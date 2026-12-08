@@ -176,32 +176,16 @@ def build_home_text(user, balance: Decimal) -> str:
     name = user.first_name or "there"
     channel_url = get_channel_url()
     return (
-        "🏪 *Welcome to the Account Shop*
-
-"
-        f"👋 *Hey {name}*
-"
-        "_Premium products. Fast delivery. Best prices._
-
-"
-        "• 🛍 *Shop:* browse and buy
-"
-        "• 💰 *Deposit:* add funds
-"
-        "• 👤 *My Profile:* balance and orders
-
-"
-        f"📣 *Channel:* [Join Channel]({channel_url})
-
-"
-        f"Terms of Service: [Read here]({TOS_URL})
-
-"
-        "🎬 *Made By:* @mizu221
-"
-        f"💳 *Wallet Balance:* `${balance:.2f} USD`
-
-"
+        "🏪 *Welcome to the Account Shop*\n\n"
+        f"👋 *Hey {name}*\n"
+        "_Premium products. Fast delivery. Best prices._\n\n"
+        "• 🛍 *Shop:* browse and buy\n"
+        "• 💰 *Deposit:* add funds\n"
+        "• 👤 *My Profile:* balance and orders\n\n"
+        f"📣 *Channel:* [Join Channel]({channel_url})\n\n"
+        f"Terms of Service: [Read here]({TOS_URL})\n\n"
+        "🎬 *Made By:* @mizu221\n"
+        f"💳 *Wallet Balance:* `${balance:.2f} USD`\n\n"
         "_Choose an option below to continue._"
     )
 
@@ -240,15 +224,10 @@ async def menu_profile(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             order_count = cur.fetchone()[0]
 
     text = (
-        "👤 *My Profile*
-
-"
-        f"• *Name:* {user.full_name}
-"
-        f"• *Telegram ID:* `{user.id}`
-"
-        f"• *Wallet Balance:* `${balance:.2f} USD`
-"
+        "👤 *My Profile*\n\n"
+        f"• *Name:* {user.full_name}\n"
+        f"• *Telegram ID:* `{user.id}`\n"
+        f"• *Wallet Balance:* `${balance:.2f} USD`\n"
         f"• *Total Orders:* *{order_count}*"
     )
     keyboard = InlineKeyboardMarkup([
@@ -263,11 +242,8 @@ async def menu_support(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await query.answer()
 
     text = (
-        "🆘 *Customer Support*
-
-"
-        "Need help with a deposit, order, or account issue?
-"
+        "🆘 *Customer Support*\n\n"
+        "Need help with a deposit, order, or account issue?\n"
         f"Contact our admin directly: *@{ADMIN_USERNAME}*"
     )
     keyboard = InlineKeyboardMarkup([
@@ -289,18 +265,11 @@ async def menu_shop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             avail = cur.fetchone()[0]
 
     text = (
-        "🛍 *Shop — Available Products*
-
-"
-        "🎬 *Netflix Monthly*
-"
-        f"• *Price:* `${price:.2f} USD`
-"
-        f"• *In Stock:* `{avail}`
-"
-        f"• *Your Wallet:* `${balance:.2f} USD`
-
-"
+        "🛍 *Shop — Available Products*\n\n"
+        "🎬 *Netflix Monthly*\n"
+        f"• *Price:* `${price:.2f} USD`\n"
+        f"• *In Stock:* `{avail}`\n"
+        f"• *Your Wallet:* `${balance:.2f} USD`\n\n"
         "Tap below to buy using your wallet balance:"
     )
     keyboard = InlineKeyboardMarkup([
@@ -317,12 +286,8 @@ async def menu_deposit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
     balance = get_balance(query.from_user.id)
 
     text = (
-        "💰 *Deposit to Wallet*
-
-"
-        f"Current Balance: *${balance:.2f} USD*
-
-"
+        "💰 *Deposit to Wallet*\n\n"
+        f"Current Balance: *${balance:.2f} USD*\n\n"
         "Choose a deposit method:"
     )
     keyboard = InlineKeyboardMarkup([
@@ -341,11 +306,8 @@ async def deposit_qris(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
     await query.answer()
 
     caption = (
-        "🇮🇩 *QRIS Deposit*
-
-"
-        "1. Scan the QRIS code and pay your desired amount.
-"
+        "🇮🇩 *QRIS Deposit*\n\n"
+        "1. Scan the QRIS code and pay your desired amount.\n"
         "2. Tap below to notify admin so your wallet balance can be credited."
     )
     keyboard = InlineKeyboardMarkup([
@@ -366,10 +328,8 @@ async def qris_deposit_done(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     await context.bot.send_message(
         chat_id=ADMIN_CHAT_ID,
         text=(
-            "🔔 *QRIS Deposit Claim*
-"
-            f"User: {user.full_name} (@{user.username or 'N/A'}, ID: `{user.id}`)
-"
+            "🔔 *QRIS Deposit Claim*\n"
+            f"User: {user.full_name} (@{user.username or 'N/A'}, ID: `{user.id}`)\n"
             f"Credit wallet with command: `/addbalance {user.id} 5.00`"
         ),
         parse_mode="Markdown",
@@ -382,16 +342,10 @@ async def deposit_bep20(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
     await query.answer()
 
     text = (
-        "🪙 *Deposit via BEP20 (BNB Smart Chain)*
-
-"
-        "Send **USDT / USDC / BNB (BEP20)** to:
-"
-        f"`{BEP20_WALLET}`
-
-"
-        "⚠️ Use **BNB Smart Chain (BEP20)** only.
-"
+        "🪙 *Deposit via BEP20 (BNB Smart Chain)*\n\n"
+        "Send **USDT / USDC / BNB (BEP20)** to:\n"
+        f"`{BEP20_WALLET}`\n\n"
+        "⚠️ Use **BNB Smart Chain (BEP20)** only.\n"
         "Once sent, **paste your Transaction Hash (`0x...`)** here to credit your wallet:"
     )
     keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="menu_deposit")]])
@@ -463,9 +417,7 @@ async def receive_deposit_tx(update: Update, context: ContextTypes.DEFAULT_TYPE)
     ok, label, usd_amount = await inspect_bep20_deposit(normalized_hash)
 
     if not ok or usd_amount <= 0:
-        await checking_msg.edit_text(f"{label}
-
-Send another hash or /start.", parse_mode="Markdown")
+        await checking_msg.edit_text(f"{label}\n\nSend another hash or /start.", parse_mode="Markdown")
         return WAITING_DEPOSIT_TX
 
     with psycopg.connect(DATABASE_URL) as conn:
@@ -490,13 +442,9 @@ Send another hash or /start.", parse_mode="Markdown")
         conn.commit()
 
     await checking_msg.edit_text(
-        f"✅ *Deposit Confirmed!*
-
-"
-        f"• *Received:* {label}
-"
-        f"• *Credited:* `${usd_amount:.2f} USD`
-"
+        f"✅ *Deposit Confirmed!*\n\n"
+        f"• *Received:* {label}\n"
+        f"• *Credited:* `${usd_amount:.2f} USD`\n"
         f"• *New Wallet Balance:* `${new_balance:.2f} USD`",
         parse_mode="Markdown",
         reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🛍 Go to Shop", callback_data="menu_shop")]]),
@@ -504,12 +452,9 @@ Send another hash or /start.", parse_mode="Markdown")
     await context.bot.send_message(
         chat_id=ADMIN_CHAT_ID,
         text=(
-            f"💵 *BEP20 Wallet Deposit*
-"
-            f"User: `{user.id}` (@{user.username or 'N/A'})
-"
-            f"Amount: {label} (`${usd_amount:.2f}`)
-"
+            f"💵 *BEP20 Wallet Deposit*\n"
+            f"User: `{user.id}` (@{user.username or 'N/A'})\n"
+            f"Amount: {label} (`${usd_amount:.2f}`)\n"
             f"Tx: `https://bscscan.com/tx/{normalized_hash}`"
         ),
         parse_mode="Markdown",
@@ -541,11 +486,8 @@ async def buy_netflix_monthly(update: Update, context: ContextTypes.DEFAULT_TYPE
     if not updated:
         bal = get_balance(user.id)
         await query.edit_message_text(
-            f"❌ *Insufficient Wallet Balance*
-
-"
-            f"Price: *${price:.2f} USD*
-"
+            f"❌ *Insufficient Wallet Balance*\n\n"
+            f"Price: *${price:.2f} USD*\n"
             f"Your Balance: *${bal:.2f} USD*",
             parse_mode="Markdown",
             reply_markup=InlineKeyboardMarkup([
@@ -617,11 +559,8 @@ async def buy_netflix_monthly(update: Update, context: ContextTypes.DEFAULT_TYPE
 
     if assigned_account:
         await status_msg.edit_text(
-            "🎉 *Netflix Monthly Delivered!*
-
-"
-            f"📧 Email: `{assigned_account['email']}`
-"
+            "🎉 *Netflix Monthly Delivered!*\n\n"
+            f"📧 Email: `{assigned_account['email']}`\n"
             f"🔑 Password: `{assigned_account['password']}`",
             parse_mode="Markdown",
             reply_markup=back_home_keyboard(),
@@ -629,12 +568,9 @@ async def buy_netflix_monthly(update: Update, context: ContextTypes.DEFAULT_TYPE
         await context.bot.send_message(
             chat_id=ADMIN_CHAT_ID,
             text=(
-                f"🎬 *Netflix Monthly Sold*
-"
-                f"User: `{user.id}` (@{user.username or 'N/A'})
-"
-                f"Account: `{assigned_account['email']}`
-"
+                f"🎬 *Netflix Monthly Sold*\n"
+                f"User: `{user.id}` (@{user.username or 'N/A'})\n"
+                f"Account: `{assigned_account['email']}`\n"
                 f"Paid: `${price:.2f} USD` (Wallet)"
             ),
             parse_mode="Markdown",
@@ -683,8 +619,7 @@ async def cmd_setchannel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return
     if not context.args:
         await update.message.reply_text(
-            f"Current channel: {get_channel_url()}
-Usage: `/setchannel https://t.me/yourchannel`",
+            f"Current channel: {get_channel_url()}\nUsage: `/setchannel https://t.me/yourchannel`",
             parse_mode="Markdown",
             disable_web_page_preview=True,
         )
@@ -777,14 +712,10 @@ async def cmd_stock(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             cur.execute("SELECT status, COUNT(*) FROM netflix_accounts GROUP BY status")
             counts = dict(cur.fetchall())
     await update.message.reply_text(
-        f"📦 *Stock* (Price: *${get_account_price_usd():.2f}*)
-"
-        f"🟢 Available: *{counts.get('available', 0)}*
-"
-        f"🔄 Checking: *{counts.get('checking', 0)}*
-"
-        f"🔵 Sold: *{counts.get('sold', 0)}*
-"
+        f"📦 *Stock* (Price: *${get_account_price_usd():.2f}*)\n"
+        f"🟢 Available: *{counts.get('available', 0)}*\n"
+        f"🔄 Checking: *{counts.get('checking', 0)}*\n"
+        f"🔵 Sold: *{counts.get('sold', 0)}*\n"
         f"🔴 Invalid: *{counts.get('invalid', 0)}*",
         parse_mode="Markdown",
     )
@@ -794,19 +725,12 @@ async def cmd_adminhelp(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not is_admin(update):
         return
     await update.message.reply_text(
-        "🛠 *Admin Commands*
-
-"
-        "• `/setprice 5.00` — Set Netflix Monthly price
-"
-        "• `/setchannel https://t.me/yourchannel` — Set Channel link
-"
-        "• `/addaccount email:pass` — Add 1 Netflix account
-"
-        "• `/addbulk` — Paste multiple `email:pass` lines
-"
-        "• `/stock` — View available/sold/invalid counts
-"
+        "🛠 *Admin Commands*\n\n"
+        "• `/setprice 5.00` — Set Netflix Monthly price\n"
+        "• `/setchannel https://t.me/yourchannel` — Set Channel link\n"
+        "• `/addaccount email:pass` — Add 1 Netflix account\n"
+        "• `/addbulk` — Paste multiple `email:pass` lines\n"
+        "• `/stock` — View available/sold/invalid counts\n"
         "• `/addbalance <user_id> <amount>` — Credit user wallet (e.g., for QRIS)",
         parse_mode="Markdown",
     )
