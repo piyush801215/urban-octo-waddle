@@ -1,3 +1,4 @@
+
 import os
 from urllib.parse import urlparse
 from curl_cffi.requests import AsyncSession
@@ -93,11 +94,9 @@ async def check_cookie_valid(cookie_str: str) -> tuple[bool, str]:
                 flush=True,
             )
 
-            # If redirected to login or sign-in page, cookie is not valid/active
-            if "/login" in final_url or "sign in" in body[:4000] and "membership" not in body:
+            if "/login" in final_url or ("sign in" in body[:4000] and "membership" not in body):
                 return False, f"Cookie expired or redirected to login ({final_url})"
 
-            # Authenticated account/browse indicators
             auth_markers = [
                 "membership & billing",
                 "account",
@@ -115,3 +114,15 @@ async def check_cookie_valid(cookie_str: str) -> tuple[bool, str]:
     except Exception as exc:
         print(f"[cookie-check] error: {type(exc).__name__}: {exc}", flush=True)
         return False, f"Cookie check error: {type(exc).__name__}: {exc}"
+
+
+async def check_netflix_credentials(email: str, password: str) -> tuple[bool, str]:
+    """Compatibility entry point imported by bot.py."""
+    if not email or not password:
+        return False, "Invalid credentials: missing email or password"
+
+    if "|" in password:
+        _, cookie_str = password.split("|", 1)
+        return await check_cookie_valid(cookie_str)
+
+    return False, "Invalid credentials: missing cookie (use password|cookie)"
