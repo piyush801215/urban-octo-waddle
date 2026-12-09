@@ -1,3 +1,4 @@
+import html
 import os
 import re
 from decimal import Decimal
@@ -25,6 +26,14 @@ BEP20_WALLET = os.environ.get("BEP20_WALLET", "0xYourBEP20WalletAddressHere").lo
 QRIS_IMAGE_URL = os.environ.get("QRIS_IMAGE_URL", "")
 BSC_RPC_URL = os.environ.get("BSC_RPC_URL", "https://bsc-dataseed.binance.org/")
 
+# Optional Telegram Premium Custom Emoji IDs (Bot API 9.4+)
+EMOJI_SHOP = os.environ.get("EMOJI_SHOP", "").strip()
+EMOJI_PROFILE = os.environ.get("EMOJI_PROFILE", "").strip()
+EMOJI_DEPOSIT = os.environ.get("EMOJI_DEPOSIT", "").strip()
+EMOJI_SUPPORT = os.environ.get("EMOJI_SUPPORT", "").strip()
+EMOJI_NETFLIX = os.environ.get("EMOJI_NETFLIX", "").strip()
+EMOJI_CHANNEL = os.environ.get("EMOJI_CHANNEL", "").strip()
+
 TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
 KNOWN_TOKENS = {
     "0x55d398326f99059ff775485246999027b3197955": ("USDT", 18, True),
@@ -32,6 +41,36 @@ KNOWN_TOKENS = {
 }
 
 WAITING_DEPOSIT_TX, WAITING_BULK_ACCOUNTS = 1, 2
+
+
+def tg_emoji(emoji_id: str, fallback: str) -> str:
+    if emoji_id:
+        return f'<tg-emoji emoji-id="{html.escape(emoji_id)}">{fallback}</tg-emoji>'
+    return fallback
+
+
+def styled_btn(
+    text: str,
+    *,
+    callback_data: str | None = None,
+    url: str | None = None,
+    style: str | None = None,
+    icon_emoji_id: str = "",
+) -> InlineKeyboardButton:
+    extra: dict[str, str] = {}
+    if style:
+        extra["style"] = style  # "primary" (blue), "success" (green), "danger" (red)
+    if icon_emoji_id:
+        extra["icon_custom_emoji_id"] = icon_emoji_id
+
+    kwargs: dict = {"text": text}
+    if callback_data:
+        kwargs["callback_data"] = callback_data
+    if url:
+        kwargs["url"] = url
+    if extra:
+        kwargs["api_kwargs"] = extra
+    return InlineKeyboardButton(**kwargs)
 
 
 def init_db() -> None:
@@ -124,7 +163,7 @@ def add_single_account(email: str, password: str) -> tuple[bool, str]:
     email = email.strip().lower()
     password = password.strip()
     if "@" not in email or not password:
-        return False, f"Invalid format: `{email}:{password}`"
+        return False, f"Invalid format: <code>{html.escape(email)}:{html.escape(password)}</code>"
     try:
         with psycopg.connect(DATABASE_URL) as conn:
             with conn.cursor() as cur:
@@ -140,10 +179,10 @@ def add_single_account(email: str, password: str) -> tuple[bool, str]:
                 inserted = cur.fetchone()
             conn.commit()
         if not inserted:
-            return False, f"Already in DB: `{email}`"
-        return True, f"Added `{email}`"
+            return False, f"Already in DB: <code>{html.escape(email)}</code>"
+        return True, f"Added <code>{html.escape(email)}</code>"
     except Exception as e:
-        return False, f"DB error for `{email}`: {e}"
+        return False, f"DB error for <code>{html.escape(email)}</code>: {html.escape(str(e))}"
 
 
 async def get_bnb_usd_price(client: httpx.AsyncClient) -> Decimal | None:
@@ -159,34 +198,72 @@ async def get_bnb_usd_price(client: httpx.AsyncClient) -> Decimal | None:
 
 def home_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("🛍 Shop", callback_data="menu_shop")],
         [
-            InlineKeyboardButton("👤 My Profile", callback_data="menu_profile"),
-            InlineKeyboardButton("💰 Deposit", callback_data="menu_deposit"),
+            styled_btn(
+                "Shop" if EMOJI_SHOP else "🛍 Shop",
+                callback_data="menu_shop",
+                style="primary",
+                icon_emoji_id=EMOJI_SHOP,
+            )
         ],
-        [InlineKeyboardButton("🆘 Support", callback_data="menu_support")],
+        [
+            styled_btn(
+                "My Profile" if EMOJI_PROFILE else "👤 My Profile",
+                callback_data="menu_profile",
+                style="success",
+                icon_emoji_id=EMOJI_PROFILE,
+            ),
+            styled_btn(
+                "Deposit" if EMOJI_DEPOSIT else "💰 Deposit",
+                callback_data="menu_deposit",
+                style="success",
+                icon_emoji_id=EMOJI_DEPOSIT,
+            ),
+        ],
+        [
+            styled_btn(
+                "Support" if EMOJI_SUPPORT else "🆘 Support",
+                callback_data="menu_support",
+                style="success",
+                icon_emoji_id=EMOJI_SUPPORT,
+            )
+        ],
     ])
 
 
 def back_home_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back to Menu", callback_data="back_home")]])
+    return InlineKeyboardMarkup([
+        [styled_btn("⬅️ Main Menu", callback_data="back_home", style="success")]
+    ])
 
 
 def build_home_text(user, balance: Decimal) -> str:
-    name = user.first_name or "there"
-    channel_url = get_channel_url()
+    name = html.escape(user.first_name or "there")
+    channel_url = html.escape(get_channel_url(), quote=True)
+    tos_url = html.escape(TOS_URL, quote=True)
+
+    shop_ic = tg_emoji(EMOJI_SHOP, "🛍")
+    dep_ic = tg_emoji(EMOJI_DEPOSIT, "💰")
+    prof_ic = tg_emoji(EMOJI_PROFILE, "👤")
+    chan_ic = tg_emoji(EMOJI_CHANNEL, "📣")
+    nf_ic = tg_emoji(EMOJI_NETFLIX, "🎬")
+
     return (
-        "🏪 *Welcome to the Account Shop*\n\n"
-        f"👋 *Hey {name}*\n"
-        "_Premium products. Fast delivery. Best prices._\n\n"
-        "• 🛍 *Shop:* browse and buy\n"
-        "• 💰 *Deposit:* add funds\n"
-        "• 👤 *My Profile:* balance and orders\n\n"
-        f"📣 *Channel:* [Join Channel]({channel_url})\n\n"
-        f"Terms of Service: [Read here]({TOS_URL})\n\n"
-        "🎬 *Made By:* @mizu221\n"
-        f"💳 *Wallet Balance:* `${balance:.2f} USD`\n\n"
-        "_Choose an option below to continue._"
+        f"{shop_ic} <b>Welcome to the Account Shop</b>\n\n"
+        f"👋 <b>Hey {name}</b>\n"
+        "<i>Premium products. Fast delivery. Best prices.</i>\n\n"
+        "<blockquote>"
+        f"{shop_ic} <b>Shop:</b> browse and buy\n"
+        f"{dep_ic} <b>Deposit:</b> add funds\n"
+        f"{prof_ic} <b>My Profile:</b> balance and orders"
+        "</blockquote>\n\n"
+        "<blockquote>"
+        f'{chan_ic} <b>Channel:</b> <a href="{channel_url}">Join Channel</a>'
+        "</blockquote>\n\n"
+        f'Terms of Service: <a href="{tos_url}">Read here</a>\n\n'
+        f"{nf_ic} <b>Made By:</b> @mizu221\n"
+        f"💳 <b>Wallet Balance:</b> <code>${balance:.2f} USD</code>\n\n"
+        "<i>Choose an option below to continue.</i>"
     )
 
 
@@ -197,17 +274,17 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
 
     if update.message:
         await update.message.reply_text(
-            text, parse_mode="Markdown", disable_web_page_preview=True, reply_markup=home_keyboard()
+            text, parse_mode="HTML", disable_web_page_preview=True, reply_markup=home_keyboard()
         )
     elif update.callback_query:
         await update.callback_query.answer()
         try:
             await update.callback_query.edit_message_text(
-                text, parse_mode="Markdown", disable_web_page_preview=True, reply_markup=home_keyboard()
+                text, parse_mode="HTML", disable_web_page_preview=True, reply_markup=home_keyboard()
             )
         except Exception:
             await update.callback_query.message.reply_text(
-                text, parse_mode="Markdown", disable_web_page_preview=True, reply_markup=home_keyboard()
+                text, parse_mode="HTML", disable_web_page_preview=True, reply_markup=home_keyboard()
             )
     return ConversationHandler.END
 
@@ -223,34 +300,50 @@ async def menu_profile(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             cur.execute("SELECT COUNT(*) FROM orders WHERE telegram_id = %s", (user.id,))
             order_count = cur.fetchone()[0]
 
+    prof_ic = tg_emoji(EMOJI_PROFILE, "👤")
     text = (
-        "👤 *My Profile*\n\n"
-        f"• *Name:* {user.full_name}\n"
-        f"• *Telegram ID:* `{user.id}`\n"
-        f"• *Wallet Balance:* `${balance:.2f} USD`\n"
-        f"• *Total Orders:* *{order_count}*"
+        f"{prof_ic} <b>My Profile</b>\n\n"
+        f"• <b>Name:</b> {html.escape(user.full_name)}\n"
+        f"• <b>Telegram ID:</b> <code>{user.id}</code>\n"
+        f"• <b>Wallet Balance:</b> <code>${balance:.2f} USD</code>\n"
+        f"• <b>Total Orders:</b> <b>{order_count}</b>"
     )
     keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("💰 Deposit Funds", callback_data="menu_deposit")],
-        [InlineKeyboardButton("⬅️ Back to Menu", callback_data="back_home")],
+        [
+            styled_btn(
+                "Deposit Funds" if EMOJI_DEPOSIT else "💰 Deposit Funds",
+                callback_data="menu_deposit",
+                style="success",
+                icon_emoji_id=EMOJI_DEPOSIT,
+            )
+        ],
+        [styled_btn("⬅️ Back to Menu", callback_data="back_home")],
     ])
-    await query.edit_message_text(text, parse_mode="Markdown", reply_markup=keyboard)
+    await query.edit_message_text(text, parse_mode="HTML", reply_markup=keyboard)
 
 
 async def menu_support(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     await query.answer()
 
+    sup_ic = tg_emoji(EMOJI_SUPPORT, "🆘")
     text = (
-        "🆘 *Customer Support*\n\n"
+        f"{sup_ic} <b>Customer Support</b>\n\n"
         "Need help with a deposit, order, or account issue?\n"
-        f"Contact our admin directly: *@{ADMIN_USERNAME}*"
+        f"Contact our admin directly: <b>@{html.escape(ADMIN_USERNAME)}</b>"
     )
     keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton(f"💬 Contact @{ADMIN_USERNAME}", url=f"https://t.me/{ADMIN_USERNAME}")],
-        [InlineKeyboardButton("⬅️ Back to Menu", callback_data="back_home")],
+        [
+            styled_btn(
+                f"Contact @{ADMIN_USERNAME}",
+                url=f"https://t.me/{ADMIN_USERNAME}",
+                style="success",
+                icon_emoji_id=EMOJI_SUPPORT,
+            )
+        ],
+        [styled_btn("⬅️ Back to Menu", callback_data="back_home")],
     ])
-    await query.edit_message_text(text, parse_mode="Markdown", reply_markup=keyboard)
+    await query.edit_message_text(text, parse_mode="HTML", reply_markup=keyboard)
 
 
 async def menu_shop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -264,20 +357,38 @@ async def menu_shop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             cur.execute("SELECT COUNT(*) FROM netflix_accounts WHERE status = 'available'")
             avail = cur.fetchone()[0]
 
+    shop_ic = tg_emoji(EMOJI_SHOP, "🛍")
+    nf_ic = tg_emoji(EMOJI_NETFLIX, "🎬")
     text = (
-        "🛍 *Shop — Available Products*\n\n"
-        "🎬 *Netflix Monthly*\n"
-        f"• *Price:* `${price:.2f} USD`\n"
-        f"• *In Stock:* `{avail}`\n"
-        f"• *Your Wallet:* `${balance:.2f} USD`\n\n"
+        f"{shop_ic} <b>Shop — Available Products</b>\n\n"
+        f"{nf_ic} <b>Netflix Monthly</b>\n"
+        "<blockquote>"
+        f"• <b>Price:</b> <code>${price:.2f} USD</code>\n"
+        f"• <b>In Stock:</b> <code>{avail}</code>\n"
+        f"• <b>Your Wallet:</b> <code>${balance:.2f} USD</code>"
+        "</blockquote>\n\n"
         "Tap below to buy using your wallet balance:"
     )
     keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton(f"🎬 Buy Netflix Monthly (${price:.2f})", callback_data="buy_netflix_monthly")],
-        [InlineKeyboardButton("💰 Deposit via BEP20", callback_data="deposit_bep20")],
-        [InlineKeyboardButton("⬅️ Back to Menu", callback_data="back_home")],
+        [
+            styled_btn(
+                f"Buy Netflix Monthly (${price:.2f})",
+                callback_data="buy_netflix_monthly",
+                style="primary",
+                icon_emoji_id=EMOJI_NETFLIX,
+            )
+        ],
+        [
+            styled_btn(
+                "Deposit via BEP20",
+                callback_data="deposit_bep20",
+                style="success",
+                icon_emoji_id=EMOJI_DEPOSIT,
+            )
+        ],
+        [styled_btn("⬅️ Back to Menu", callback_data="back_home")],
     ])
-    await query.edit_message_text(text, parse_mode="Markdown", reply_markup=keyboard)
+    await query.edit_message_text(text, parse_mode="HTML", reply_markup=keyboard)
 
 
 async def menu_deposit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -285,19 +396,20 @@ async def menu_deposit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
     await query.answer()
     balance = get_balance(query.from_user.id)
 
+    dep_ic = tg_emoji(EMOJI_DEPOSIT, "💰")
     text = (
-        "💰 *Deposit to Wallet*\n\n"
-        f"Current Balance: *${balance:.2f} USD*\n\n"
+        f"{dep_ic} <b>Deposit to Wallet</b>\n\n"
+        f"Current Balance: <b>${balance:.2f} USD</b>\n\n"
         "Choose a deposit method:"
     )
     keyboard = InlineKeyboardMarkup([
         [
-            InlineKeyboardButton("🪙 BEP20 (Auto Tx Check)", callback_data="deposit_bep20"),
-            InlineKeyboardButton("🇮🇩 QRIS", callback_data="deposit_qris"),
+            styled_btn("🪙 BEP20 (Auto Tx Check)", callback_data="deposit_bep20", style="primary"),
+            styled_btn("🇮🇩 QRIS", callback_data="deposit_qris", style="success"),
         ],
-        [InlineKeyboardButton("⬅️ Back to Menu", callback_data="back_home")],
+        [styled_btn("⬅️ Back to Menu", callback_data="back_home")],
     ])
-    await query.edit_message_text(text, parse_mode="Markdown", reply_markup=keyboard)
+    await query.edit_message_text(text, parse_mode="HTML", reply_markup=keyboard)
     return ConversationHandler.END
 
 
@@ -306,18 +418,18 @@ async def deposit_qris(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
     await query.answer()
 
     caption = (
-        "🇮🇩 *QRIS Deposit*\n\n"
+        "🇮🇩 <b>QRIS Deposit</b>\n\n"
         "1. Scan the QRIS code and pay your desired amount.\n"
         "2. Tap below to notify admin so your wallet balance can be credited."
     )
     keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("✅ I Sent QRIS Payment", callback_data="qris_deposit_done")],
-        [InlineKeyboardButton("⬅️ Back", callback_data="menu_deposit")],
+        [styled_btn("✅ I Sent QRIS Payment", callback_data="qris_deposit_done", style="success")],
+        [styled_btn("⬅️ Back", callback_data="menu_deposit")],
     ])
     if QRIS_IMAGE_URL:
-        await query.message.reply_photo(photo=QRIS_IMAGE_URL, caption=caption, parse_mode="Markdown", reply_markup=keyboard)
+        await query.message.reply_photo(photo=QRIS_IMAGE_URL, caption=caption, parse_mode="HTML", reply_markup=keyboard)
     else:
-        await query.edit_message_text(caption, parse_mode="Markdown", reply_markup=keyboard)
+        await query.edit_message_text(caption, parse_mode="HTML", reply_markup=keyboard)
     return ConversationHandler.END
 
 
@@ -328,11 +440,11 @@ async def qris_deposit_done(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     await context.bot.send_message(
         chat_id=ADMIN_CHAT_ID,
         text=(
-            "🔔 *QRIS Deposit Claim*\n"
-            f"User: {user.full_name} (@{user.username or 'N/A'}, ID: `{user.id}`)\n"
-            f"Credit wallet with command: `/addbalance {user.id} 5.00`"
+            "🔔 <b>QRIS Deposit Claim</b>\n"
+            f"User: {html.escape(user.full_name)} (@{html.escape(user.username or 'N/A')}, ID: <code>{user.id}</code>)\n"
+            f"Credit wallet with command: <code>/addbalance {user.id} 5.00</code>"
         ),
-        parse_mode="Markdown",
+        parse_mode="HTML",
     )
     await query.message.reply_text("✅ Admin notified! Your wallet balance will be updated shortly.")
 
@@ -342,14 +454,14 @@ async def deposit_bep20(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
     await query.answer()
 
     text = (
-        "🪙 *Deposit via BEP20 (BNB Smart Chain)*\n\n"
-        "Send **USDT / USDC / BNB (BEP20)** to:\n"
-        f"`{BEP20_WALLET}`\n\n"
-        "⚠️ Use **BNB Smart Chain (BEP20)** only.\n"
-        "Once sent, **paste your Transaction Hash (`0x...`)** here to credit your wallet:"
+        "🪙 <b>Deposit via BEP20 (BNB Smart Chain)</b>\n\n"
+        "Send <b>USDT / USDC / BNB (BEP20)</b> to:\n"
+        f"<code>{BEP20_WALLET}</code>\n\n"
+        "⚠️ Use <b>BNB Smart Chain (BEP20)</b> only.\n"
+        "Once sent, <b>paste your Transaction Hash (<code>0x...</code>)</b> here to credit your wallet:"
     )
-    keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="menu_deposit")]])
-    await query.edit_message_text(text, parse_mode="Markdown", reply_markup=keyboard)
+    keyboard = InlineKeyboardMarkup([[styled_btn("❌ Cancel", callback_data="menu_deposit", style="danger")]])
+    await query.edit_message_text(text, parse_mode="HTML", reply_markup=keyboard)
     return WAITING_DEPOSIT_TX
 
 
@@ -397,8 +509,8 @@ async def receive_deposit_tx(update: Update, context: ContextTypes.DEFAULT_TYPE)
     tx_hash = update.message.text.strip()
     if not re.fullmatch(r"0x[a-fA-F0-9]{64}", tx_hash):
         await update.message.reply_text(
-            "⚠️ Invalid hash format. Send a 66-character `0x...` transaction hash or /start.",
-            parse_mode="Markdown",
+            "⚠️ Invalid hash format. Send a 66-character <code>0x...</code> transaction hash or /start.",
+            parse_mode="HTML",
         )
         return WAITING_DEPOSIT_TX
 
@@ -410,14 +522,14 @@ async def receive_deposit_tx(update: Update, context: ContextTypes.DEFAULT_TYPE)
         with conn.cursor() as cur:
             cur.execute("SELECT 1 FROM deposits WHERE tx_ref = %s", (normalized_hash,))
             if cur.fetchone():
-                await update.message.reply_text("🚫 This transaction hash has *already been credited*.", parse_mode="Markdown")
+                await update.message.reply_text("🚫 This transaction hash has <b>already been credited</b>.", parse_mode="HTML")
                 return ConversationHandler.END
 
     checking_msg = await update.message.reply_text("🔍 Verifying BEP20 transaction on BNB Smart Chain...")
     ok, label, usd_amount = await inspect_bep20_deposit(normalized_hash)
 
     if not ok or usd_amount <= 0:
-        await checking_msg.edit_text(f"{label}\n\nSend another hash or /start.", parse_mode="Markdown")
+        await checking_msg.edit_text(f"{html.escape(label)}\n\nSend another hash or /start.", parse_mode="HTML")
         return WAITING_DEPOSIT_TX
 
     with psycopg.connect(DATABASE_URL) as conn:
@@ -442,22 +554,24 @@ async def receive_deposit_tx(update: Update, context: ContextTypes.DEFAULT_TYPE)
         conn.commit()
 
     await checking_msg.edit_text(
-        f"✅ *Deposit Confirmed!*\n\n"
-        f"• *Received:* {label}\n"
-        f"• *Credited:* `${usd_amount:.2f} USD`\n"
-        f"• *New Wallet Balance:* `${new_balance:.2f} USD`",
-        parse_mode="Markdown",
-        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🛍 Go to Shop", callback_data="menu_shop")]]),
+        "✅ <b>Deposit Confirmed!</b>\n\n"
+        f"• <b>Received:</b> {html.escape(label)}\n"
+        f"• <b>Credited:</b> <code>${usd_amount:.2f} USD</code>\n"
+        f"• <b>New Wallet Balance:</b> <code>${new_balance:.2f} USD</code>",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([
+            [styled_btn("Go to Shop", callback_data="menu_shop", style="primary", icon_emoji_id=EMOJI_SHOP)]
+        ]),
     )
     await context.bot.send_message(
         chat_id=ADMIN_CHAT_ID,
         text=(
-            f"💵 *BEP20 Wallet Deposit*\n"
-            f"User: `{user.id}` (@{user.username or 'N/A'})\n"
-            f"Amount: {label} (`${usd_amount:.2f}`)\n"
-            f"Tx: `https://bscscan.com/tx/{normalized_hash}`"
+            "💵 <b>BEP20 Wallet Deposit</b>\n"
+            f"User: <code>{user.id}</code> (@{html.escape(user.username or 'N/A')})\n"
+            f"Amount: {html.escape(label)} (<code>${usd_amount:.2f}</code>)\n"
+            f"Tx: <code>https://bscscan.com/tx/{normalized_hash}</code>"
         ),
-        parse_mode="Markdown",
+        parse_mode="HTML",
     )
     return ConversationHandler.END
 
@@ -486,13 +600,13 @@ async def buy_netflix_monthly(update: Update, context: ContextTypes.DEFAULT_TYPE
     if not updated:
         bal = get_balance(user.id)
         await query.edit_message_text(
-            f"❌ *Insufficient Wallet Balance*\n\n"
-            f"Price: *${price:.2f} USD*\n"
-            f"Your Balance: *${bal:.2f} USD*",
-            parse_mode="Markdown",
+            "❌ <b>Insufficient Wallet Balance</b>\n\n"
+            f"Price: <b>${price:.2f} USD</b>\n"
+            f"Your Balance: <b>${bal:.2f} USD</b>",
+            parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("💰 Deposit via BEP20", callback_data="deposit_bep20")],
-                [InlineKeyboardButton("⬅️ Back to Menu", callback_data="back_home")],
+                [styled_btn("Deposit via BEP20", callback_data="deposit_bep20", style="success", icon_emoji_id=EMOJI_DEPOSIT)],
+                [styled_btn("⬅️ Back to Menu", callback_data="back_home")],
             ]),
         )
         return
@@ -558,22 +672,23 @@ async def buy_netflix_monthly(update: Update, context: ContextTypes.DEFAULT_TYPE
                     conn.commit()
 
     if assigned_account:
+        nf_ic = tg_emoji(EMOJI_NETFLIX, "🎬")
         await status_msg.edit_text(
-            "🎉 *Netflix Monthly Delivered!*\n\n"
-            f"📧 Email: `{assigned_account['email']}`\n"
-            f"🔑 Password: `{assigned_account['password']}`",
-            parse_mode="Markdown",
+            f"{nf_ic} <b>Netflix Monthly Delivered!</b>\n\n"
+            f"📧 Email: <code>{html.escape(assigned_account['email'])}</code>\n"
+            f"🔑 Password: <code>{html.escape(assigned_account['password'])}</code>",
+            parse_mode="HTML",
             reply_markup=back_home_keyboard(),
         )
         await context.bot.send_message(
             chat_id=ADMIN_CHAT_ID,
             text=(
-                f"🎬 *Netflix Monthly Sold*\n"
-                f"User: `{user.id}` (@{user.username or 'N/A'})\n"
-                f"Account: `{assigned_account['email']}`\n"
-                f"Paid: `${price:.2f} USD` (Wallet)"
+                "🎬 <b>Netflix Monthly Sold</b>\n"
+                f"User: <code>{user.id}</code> (@{html.escape(user.username or 'N/A')})\n"
+                f"Account: <code>{html.escape(assigned_account['email'])}</code>\n"
+                f"Paid: <code>${price:.2f} USD</code> (Wallet)"
             ),
-            parse_mode="Markdown",
+            parse_mode="HTML",
         )
     else:
         with psycopg.connect(DATABASE_URL) as conn:
@@ -585,14 +700,14 @@ async def buy_netflix_monthly(update: Update, context: ContextTypes.DEFAULT_TYPE
             conn.commit()
 
         await status_msg.edit_text(
-            f"⚠️ No valid Netflix accounts were in stock. *${price:.2f} USD* has been refunded to your wallet.",
-            parse_mode="Markdown",
+            f"⚠️ No valid Netflix accounts were in stock. <b>${price:.2f} USD</b> has been refunded to your wallet.",
+            parse_mode="HTML",
             reply_markup=back_home_keyboard(),
         )
         await context.bot.send_message(
             chat_id=ADMIN_CHAT_ID,
-            text=f"🚨 *Netflix Stock Empty* — User `{user.id}` was refunded `${price:.2f}`.",
-            parse_mode="Markdown",
+            text=f"🚨 <b>Netflix Stock Empty</b> — User <code>{user.id}</code> was refunded <code>${price:.2f}</code>.",
+            parse_mode="HTML",
         )
 
 
@@ -602,16 +717,16 @@ async def cmd_setprice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if not is_admin(update):
         return
     if not context.args:
-        await update.message.reply_text(f"Current price: *${get_account_price_usd():.2f}*", parse_mode="Markdown")
+        await update.message.reply_text(f"Current price: <b>${get_account_price_usd():.2f}</b>", parse_mode="HTML")
         return
     try:
         p = Decimal(context.args[0])
         if p <= 0:
             raise ValueError()
         set_account_price_usd(p.quantize(Decimal("0.01")))
-        await update.message.reply_text(f"✅ Netflix Monthly price set to *${p:.2f} USD*.", parse_mode="Markdown")
+        await update.message.reply_text(f"✅ Netflix Monthly price set to <b>${p:.2f} USD</b>.", parse_mode="HTML")
     except Exception:
-        await update.message.reply_text("Usage: `/setprice 5.00`", parse_mode="Markdown")
+        await update.message.reply_text("Usage: <code>/setprice 5.00</code>", parse_mode="HTML")
 
 
 async def cmd_setchannel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -619,8 +734,8 @@ async def cmd_setchannel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return
     if not context.args:
         await update.message.reply_text(
-            f"Current channel: {get_channel_url()}\nUsage: `/setchannel https://t.me/yourchannel`",
-            parse_mode="Markdown",
+            f"Current channel: {html.escape(get_channel_url())}\nUsage: <code>/setchannel https://t.me/yourchannel</code>",
+            parse_mode="HTML",
             disable_web_page_preview=True,
         )
         return
@@ -637,7 +752,7 @@ async def cmd_addbalance(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not is_admin(update):
         return
     if len(context.args) != 2:
-        await update.message.reply_text("Usage: `/addbalance <telegram_id> <amount>`", parse_mode="Markdown")
+        await update.message.reply_text("Usage: <code>/addbalance &lt;telegram_id&gt; &lt;amount&gt;</code>", parse_mode="HTML")
         return
     try:
         target_id = int(context.args[0])
@@ -657,11 +772,11 @@ async def cmd_addbalance(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 new_bal = Decimal(str(cur.fetchone()[0]))
             conn.commit()
         await update.message.reply_text(
-            f"✅ Added `${amount:.2f}` to `{target_id}`. New balance: `${new_bal:.2f}`.",
-            parse_mode="Markdown",
+            f"✅ Added <code>${amount:.2f}</code> to <code>{target_id}</code>. New balance: <code>${new_bal:.2f}</code>.",
+            parse_mode="HTML",
         )
     except Exception as e:
-        await update.message.reply_text(f"⚠️ Error: `{e}`", parse_mode="Markdown")
+        await update.message.reply_text(f"⚠️ Error: <code>{html.escape(str(e))}</code>", parse_mode="HTML")
 
 
 async def cmd_addaccount(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -669,17 +784,17 @@ async def cmd_addaccount(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return
     raw = " ".join(context.args).strip()
     if ":" not in raw:
-        await update.message.reply_text("Usage: `/addaccount email@example.com:password123`", parse_mode="Markdown")
+        await update.message.reply_text("Usage: <code>/addaccount email@example.com:password123</code>", parse_mode="HTML")
         return
     email, password = raw.split(":", 1)
     ok, msg = add_single_account(email, password)
-    await update.message.reply_text(f"{'✅' if ok else '⚠️'} {msg}", parse_mode="Markdown")
+    await update.message.reply_text(f"{'✅' if ok else '⚠️'} {msg}", parse_mode="HTML")
 
 
 async def cmd_addbulk_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     if not is_admin(update):
         return ConversationHandler.END
-    await update.message.reply_text("📥 Paste `email:password` lines (one per line), or /cancel:")
+    await update.message.reply_text("📥 Paste <code>email:password</code> lines (one per line), or /cancel:", parse_mode="HTML")
     return WAITING_BULK_ACCOUNTS
 
 
@@ -700,7 +815,7 @@ async def cmd_addbulk_receive(update: Update, context: ContextTypes.DEFAULT_TYPE
             added += 1
         else:
             skipped += 1
-    await update.message.reply_text(f"📊 Added *{added}*, skipped *{skipped}*.", parse_mode="Markdown")
+    await update.message.reply_text(f"📊 Added <b>{added}</b>, skipped <b>{skipped}</b>.", parse_mode="HTML")
     return ConversationHandler.END
 
 
@@ -712,12 +827,12 @@ async def cmd_stock(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             cur.execute("SELECT status, COUNT(*) FROM netflix_accounts GROUP BY status")
             counts = dict(cur.fetchall())
     await update.message.reply_text(
-        f"📦 *Stock* (Price: *${get_account_price_usd():.2f}*)\n"
-        f"🟢 Available: *{counts.get('available', 0)}*\n"
-        f"🔄 Checking: *{counts.get('checking', 0)}*\n"
-        f"🔵 Sold: *{counts.get('sold', 0)}*\n"
-        f"🔴 Invalid: *{counts.get('invalid', 0)}*",
-        parse_mode="Markdown",
+        f"📦 <b>Stock</b> (Price: <b>${get_account_price_usd():.2f}</b>)\n"
+        f"🟢 Available: <b>{counts.get('available', 0)}</b>\n"
+        f"🔄 Checking: <b>{counts.get('checking', 0)}</b>\n"
+        f"🔵 Sold: <b>{counts.get('sold', 0)}</b>\n"
+        f"🔴 Invalid: <b>{counts.get('invalid', 0)}</b>",
+        parse_mode="HTML",
     )
 
 
@@ -725,14 +840,14 @@ async def cmd_adminhelp(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not is_admin(update):
         return
     await update.message.reply_text(
-        "🛠 *Admin Commands*\n\n"
-        "• `/setprice 5.00` — Set Netflix Monthly price\n"
-        "• `/setchannel https://t.me/yourchannel` — Set Channel link\n"
-        "• `/addaccount email:pass` — Add 1 Netflix account\n"
-        "• `/addbulk` — Paste multiple `email:pass` lines\n"
-        "• `/stock` — View available/sold/invalid counts\n"
-        "• `/addbalance <user_id> <amount>` — Credit user wallet (e.g., for QRIS)",
-        parse_mode="Markdown",
+        "🛠 <b>Admin Commands</b>\n\n"
+        "• <code>/setprice 5.00</code> — Set Netflix Monthly price\n"
+        "• <code>/setchannel https://t.me/yourchannel</code> — Set Channel link\n"
+        "• <code>/addaccount email:pass</code> — Add 1 Netflix account\n"
+        "• <code>/addbulk</code> — Paste multiple <code>email:pass</code> lines\n"
+        "• <code>/stock</code> — View available/sold/invalid counts\n"
+        "• <code>/addbalance &lt;user_id&gt; &lt;amount&gt;</code> — Credit user wallet",
+        parse_mode="HTML",
     )
 
 
