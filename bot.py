@@ -715,7 +715,8 @@ async def buy_netflix_monthly(update: Update, context: ContextTypes.DEFAULT_TYPE
                         (user.id, price, acc_id),
                     )
                     conn.commit()
-                    assigned_account = {"email": email, "password": password}
+                    clean_password = password.split("|", 1)[0].strip()
+                    assigned_account = {"email": email, "password": clean_password}
                     break
                 else:
                     cur.execute(
