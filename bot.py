@@ -40,8 +40,11 @@ EMOJI_SETTING_KEYS = [
     "emoji_deposit",
     "emoji_support",
     "emoji_netflix",
-    "emoji_channel",
+    "emoji_channel", 
+    "emoji_wave",
+    "emoji_wallet",
 ]
+
 
 
 def init_db() -> None:
