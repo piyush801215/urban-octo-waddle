@@ -26,14 +26,6 @@ BEP20_WALLET = os.environ.get("BEP20_WALLET", "0xYourBEP20WalletAddressHere").lo
 QRIS_IMAGE_URL = os.environ.get("QRIS_IMAGE_URL", "")
 BSC_RPC_URL = os.environ.get("BSC_RPC_URL", "https://bsc-dataseed.binance.org/")
 
-# Optional Telegram Premium Custom Emoji IDs (Bot API 9.4+)
-EMOJI_SHOP = os.environ.get("EMOJI_SHOP", "").strip()
-EMOJI_PROFILE = os.environ.get("EMOJI_PROFILE", "").strip()
-EMOJI_DEPOSIT = os.environ.get("EMOJI_DEPOSIT", "").strip()
-EMOJI_SUPPORT = os.environ.get("EMOJI_SUPPORT", "").strip()
-EMOJI_NETFLIX = os.environ.get("EMOJI_NETFLIX", "").strip()
-EMOJI_CHANNEL = os.environ.get("EMOJI_CHANNEL", "").strip()
-
 TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
 KNOWN_TOKENS = {
     "0x55d398326f99059ff775485246999027b3197955": ("USDT", 18, True),
@@ -42,35 +34,14 @@ KNOWN_TOKENS = {
 
 WAITING_DEPOSIT_TX, WAITING_BULK_ACCOUNTS = 1, 2
 
-
-def tg_emoji(emoji_id: str, fallback: str) -> str:
-    if emoji_id:
-        return f'<tg-emoji emoji-id="{html.escape(emoji_id)}">{fallback}</tg-emoji>'
-    return fallback
-
-
-def styled_btn(
-    text: str,
-    *,
-    callback_data: str | None = None,
-    url: str | None = None,
-    style: str | None = None,
-    icon_emoji_id: str = "",
-) -> InlineKeyboardButton:
-    extra: dict[str, str] = {}
-    if style:
-        extra["style"] = style  # "primary" (blue), "success" (green), "danger" (red)
-    if icon_emoji_id:
-        extra["icon_custom_emoji_id"] = icon_emoji_id
-
-    kwargs: dict = {"text": text}
-    if callback_data:
-        kwargs["callback_data"] = callback_data
-    if url:
-        kwargs["url"] = url
-    if extra:
-        kwargs["api_kwargs"] = extra
-    return InlineKeyboardButton(**kwargs)
+EMOJI_SETTING_KEYS = [
+    "emoji_shop",
+    "emoji_profile",
+    "emoji_deposit",
+    "emoji_support",
+    "emoji_netflix",
+    "emoji_channel",
+]
 
 
 def init_db() -> None:
@@ -115,6 +86,40 @@ def set_setting(key: str, value: str) -> None:
                 (key, value),
             )
         conn.commit()
+
+
+def get_emoji_id(key: str) -> str:
+    return get_setting(key, "").strip()
+
+
+def tg_emoji(emoji_id: str, fallback: str) -> str:
+    if emoji_id:
+        return f'<tg-emoji emoji-id="{html.escape(emoji_id)}">{fallback}</tg-emoji>'
+    return fallback
+
+
+def styled_btn(
+    text: str,
+    *,
+    callback_data: str | None = None,
+    url: str | None = None,
+    style: str | None = None,
+    icon_emoji_id: str = "",
+) -> InlineKeyboardButton:
+    extra: dict[str, str] = {}
+    if style:
+        extra["style"] = style  # "primary" (blue), "success" (green), "danger" (red)
+    if icon_emoji_id:
+        extra["icon_custom_emoji_id"] = icon_emoji_id
+
+    kwargs: dict = {"text": text}
+    if callback_data:
+        kwargs["callback_data"] = callback_data
+    if url:
+        kwargs["url"] = url
+    if extra:
+        kwargs["api_kwargs"] = extra
+    return InlineKeyboardButton(**kwargs)
 
 
 def get_account_price_usd() -> Decimal:
@@ -197,35 +202,40 @@ async def get_bnb_usd_price(client: httpx.AsyncClient) -> Decimal | None:
 
 
 def home_keyboard() -> InlineKeyboardMarkup:
+    shop_id = get_emoji_id("emoji_shop")
+    prof_id = get_emoji_id("emoji_profile")
+    dep_id = get_emoji_id("emoji_deposit")
+    sup_id = get_emoji_id("emoji_support")
+
     return InlineKeyboardMarkup([
         [
             styled_btn(
-                "Shop" if EMOJI_SHOP else "🛍 Shop",
+                "Shop" if shop_id else "🛍 Shop",
                 callback_data="menu_shop",
                 style="primary",
-                icon_emoji_id=EMOJI_SHOP,
+                icon_emoji_id=shop_id,
             )
         ],
         [
             styled_btn(
-                "My Profile" if EMOJI_PROFILE else "👤 My Profile",
+                "My Profile" if prof_id else "👤 My Profile",
                 callback_data="menu_profile",
                 style="success",
-                icon_emoji_id=EMOJI_PROFILE,
+                icon_emoji_id=prof_id,
             ),
             styled_btn(
-                "Deposit" if EMOJI_DEPOSIT else "💰 Deposit",
+                "Deposit" if dep_id else "💰 Deposit",
                 callback_data="menu_deposit",
                 style="success",
-                icon_emoji_id=EMOJI_DEPOSIT,
+                icon_emoji_id=dep_id,
             ),
         ],
         [
             styled_btn(
-                "Support" if EMOJI_SUPPORT else "🆘 Support",
+                "Support" if sup_id else "🆘 Support",
                 callback_data="menu_support",
                 style="success",
-                icon_emoji_id=EMOJI_SUPPORT,
+                icon_emoji_id=sup_id,
             )
         ],
     ])
@@ -242,11 +252,11 @@ def build_home_text(user, balance: Decimal) -> str:
     channel_url = html.escape(get_channel_url(), quote=True)
     tos_url = html.escape(TOS_URL, quote=True)
 
-    shop_ic = tg_emoji(EMOJI_SHOP, "🛍")
-    dep_ic = tg_emoji(EMOJI_DEPOSIT, "💰")
-    prof_ic = tg_emoji(EMOJI_PROFILE, "👤")
-    chan_ic = tg_emoji(EMOJI_CHANNEL, "📣")
-    nf_ic = tg_emoji(EMOJI_NETFLIX, "🎬")
+    shop_ic = tg_emoji(get_emoji_id("emoji_shop"), "🛍")
+    dep_ic = tg_emoji(get_emoji_id("emoji_deposit"), "💰")
+    prof_ic = tg_emoji(get_emoji_id("emoji_profile"), "👤")
+    chan_ic = tg_emoji(get_emoji_id("emoji_channel"), "📣")
+    nf_ic = tg_emoji(get_emoji_id("emoji_netflix"), "🎬")
 
     return (
         f"{shop_ic} <b>Welcome to the Account Shop</b>\n\n"
@@ -300,7 +310,8 @@ async def menu_profile(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             cur.execute("SELECT COUNT(*) FROM orders WHERE telegram_id = %s", (user.id,))
             order_count = cur.fetchone()[0]
 
-    prof_ic = tg_emoji(EMOJI_PROFILE, "👤")
+    prof_ic = tg_emoji(get_emoji_id("emoji_profile"), "👤")
+    dep_id = get_emoji_id("emoji_deposit")
     text = (
         f"{prof_ic} <b>My Profile</b>\n\n"
         f"• <b>Name:</b> {html.escape(user.full_name)}\n"
@@ -311,10 +322,10 @@ async def menu_profile(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     keyboard = InlineKeyboardMarkup([
         [
             styled_btn(
-                "Deposit Funds" if EMOJI_DEPOSIT else "💰 Deposit Funds",
+                "Deposit Funds" if dep_id else "💰 Deposit Funds",
                 callback_data="menu_deposit",
                 style="success",
-                icon_emoji_id=EMOJI_DEPOSIT,
+                icon_emoji_id=dep_id,
             )
         ],
         [styled_btn("⬅️ Back to Menu", callback_data="back_home")],
@@ -326,7 +337,8 @@ async def menu_support(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     query = update.callback_query
     await query.answer()
 
-    sup_ic = tg_emoji(EMOJI_SUPPORT, "🆘")
+    sup_id = get_emoji_id("emoji_support")
+    sup_ic = tg_emoji(sup_id, "🆘")
     text = (
         f"{sup_ic} <b>Customer Support</b>\n\n"
         "Need help with a deposit, order, or account issue?\n"
@@ -338,7 +350,7 @@ async def menu_support(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 f"Contact @{ADMIN_USERNAME}",
                 url=f"https://t.me/{ADMIN_USERNAME}",
                 style="success",
-                icon_emoji_id=EMOJI_SUPPORT,
+                icon_emoji_id=sup_id,
             )
         ],
         [styled_btn("⬅️ Back to Menu", callback_data="back_home")],
@@ -357,8 +369,10 @@ async def menu_shop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             cur.execute("SELECT COUNT(*) FROM netflix_accounts WHERE status = 'available'")
             avail = cur.fetchone()[0]
 
-    shop_ic = tg_emoji(EMOJI_SHOP, "🛍")
-    nf_ic = tg_emoji(EMOJI_NETFLIX, "🎬")
+    shop_ic = tg_emoji(get_emoji_id("emoji_shop"), "🛍")
+    nf_id = get_emoji_id("emoji_netflix")
+    dep_id = get_emoji_id("emoji_deposit")
+    nf_ic = tg_emoji(nf_id, "🎬")
     text = (
         f"{shop_ic} <b>Shop — Available Products</b>\n\n"
         f"{nf_ic} <b>Netflix Monthly</b>\n"
@@ -375,7 +389,7 @@ async def menu_shop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 f"Buy Netflix Monthly (${price:.2f})",
                 callback_data="buy_netflix_monthly",
                 style="primary",
-                icon_emoji_id=EMOJI_NETFLIX,
+                icon_emoji_id=nf_id,
             )
         ],
         [
@@ -383,7 +397,7 @@ async def menu_shop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 "Deposit via BEP20",
                 callback_data="deposit_bep20",
                 style="success",
-                icon_emoji_id=EMOJI_DEPOSIT,
+                icon_emoji_id=dep_id,
             )
         ],
         [styled_btn("⬅️ Back to Menu", callback_data="back_home")],
@@ -396,7 +410,7 @@ async def menu_deposit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
     await query.answer()
     balance = get_balance(query.from_user.id)
 
-    dep_ic = tg_emoji(EMOJI_DEPOSIT, "💰")
+    dep_ic = tg_emoji(get_emoji_id("emoji_deposit"), "💰")
     text = (
         f"{dep_ic} <b>Deposit to Wallet</b>\n\n"
         f"Current Balance: <b>${balance:.2f} USD</b>\n\n"
@@ -553,6 +567,7 @@ async def receive_deposit_tx(update: Update, context: ContextTypes.DEFAULT_TYPE)
             new_balance = Decimal(str(cur.fetchone()[0]))
         conn.commit()
 
+    shop_id = get_emoji_id("emoji_shop")
     await checking_msg.edit_text(
         "✅ <b>Deposit Confirmed!</b>\n\n"
         f"• <b>Received:</b> {html.escape(label)}\n"
@@ -560,7 +575,7 @@ async def receive_deposit_tx(update: Update, context: ContextTypes.DEFAULT_TYPE)
         f"• <b>New Wallet Balance:</b> <code>${new_balance:.2f} USD</code>",
         parse_mode="HTML",
         reply_markup=InlineKeyboardMarkup([
-            [styled_btn("Go to Shop", callback_data="menu_shop", style="primary", icon_emoji_id=EMOJI_SHOP)]
+            [styled_btn("Go to Shop", callback_data="menu_shop", style="primary", icon_emoji_id=shop_id)]
         ]),
     )
     await context.bot.send_message(
@@ -599,13 +614,14 @@ async def buy_netflix_monthly(update: Update, context: ContextTypes.DEFAULT_TYPE
 
     if not updated:
         bal = get_balance(user.id)
+        dep_id = get_emoji_id("emoji_deposit")
         await query.edit_message_text(
             "❌ <b>Insufficient Wallet Balance</b>\n\n"
             f"Price: <b>${price:.2f} USD</b>\n"
             f"Your Balance: <b>${bal:.2f} USD</b>",
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([
-                [styled_btn("Deposit via BEP20", callback_data="deposit_bep20", style="success", icon_emoji_id=EMOJI_DEPOSIT)],
+                [styled_btn("Deposit via BEP20", callback_data="deposit_bep20", style="success", icon_emoji_id=dep_id)],
                 [styled_btn("⬅️ Back to Menu", callback_data="back_home")],
             ]),
         )
@@ -672,7 +688,7 @@ async def buy_netflix_monthly(update: Update, context: ContextTypes.DEFAULT_TYPE
                     conn.commit()
 
     if assigned_account:
-        nf_ic = tg_emoji(EMOJI_NETFLIX, "🎬")
+        nf_ic = tg_emoji(get_emoji_id("emoji_netflix"), "🎬")
         await status_msg.edit_text(
             f"{nf_ic} <b>Netflix Monthly Delivered!</b>\n\n"
             f"📧 Email: <code>{html.escape(assigned_account['email'])}</code>\n"
@@ -712,6 +728,39 @@ async def buy_netflix_monthly(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 
 # --- ADMIN COMMANDS ---
+
+async def cmd_setemojis(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update):
+        return
+
+    msg = update.message.reply_to_message or update.message
+    entities = msg.entities or []
+    ids = [e.custom_emoji_id for e in entities if e.type == "custom_emoji" and e.custom_emoji_id]
+
+    if not ids:
+        await update.message.reply_text(
+            "Send <code>/setemojis</code> along with up to 6 Premium emojis in one message (or reply to a message with them).\n\n"
+            "<b>Order:</b>\n"
+            "1. Shop\n"
+            "2. My Profile\n"
+            "3. Deposit\n"
+            "4. Support\n"
+            "5. Netflix\n"
+            "6. Channel",
+            parse_mode="HTML",
+        )
+        return
+
+    saved = []
+    for key, cid in zip(EMOJI_SETTING_KEYS, ids):
+        set_setting(key, cid)
+        saved.append(f"• <code>{key}</code> = <code>{cid}</code>")
+
+    await update.message.reply_text(
+        "✅ <b>Saved custom emojis!</b> Run /start to see them.\n\n" + "\n".join(saved),
+        parse_mode="HTML",
+    )
+
 
 async def cmd_setprice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_admin(update):
@@ -841,6 +890,7 @@ async def cmd_adminhelp(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
     await update.message.reply_text(
         "🛠 <b>Admin Commands</b>\n\n"
+        "• <code>/setemojis</code> + 6 Premium emojis — Save custom icons (Shop, Profile, Deposit, Support, Netflix, Channel)\n"
         "• <code>/setprice 5.00</code> — Set Netflix Monthly price\n"
         "• <code>/setchannel https://t.me/yourchannel</code> — Set Channel link\n"
         "• <code>/addaccount email:pass</code> — Add 1 Netflix account\n"
@@ -879,6 +929,7 @@ def main() -> None:
     )
 
     app.add_handler(conv_handler)
+    app.add_handler(CommandHandler("setemojis", cmd_setemojis))
     app.add_handler(CommandHandler("setprice", cmd_setprice))
     app.add_handler(CommandHandler("setchannel", cmd_setchannel))
     app.add_handler(CommandHandler("addbalance", cmd_addbalance))
