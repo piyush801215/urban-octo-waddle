@@ -1,3 +1,4 @@
+
 import html
 import os
 import re
@@ -35,16 +36,17 @@ KNOWN_TOKENS = {
 WAITING_DEPOSIT_TX, WAITING_BULK_ACCOUNTS = 1, 2
 
 EMOJI_SETTING_KEYS = [
-    "emoji_shop",
-    "emoji_profile",
-    "emoji_deposit",
-    "emoji_support",
-    "emoji_netflix",
-    "emoji_channel", 
-    "emoji_wave",
-    "emoji_wallet",
+    "emoji_shop",      # 1
+    "emoji_profile",   # 2
+    "emoji_deposit",   # 3
+    "emoji_support",   # 4
+    "emoji_netflix",   # 5
+    "emoji_channel",   # 6
+    "emoji_wave",      # 7
+    "emoji_wallet",    # 8
+    "emoji_check",     # 9
+    "emoji_warn",      # 10
 ]
-
 
 
 def init_db() -> None:
@@ -260,10 +262,12 @@ def build_home_text(user, balance: Decimal) -> str:
     prof_ic = tg_emoji(get_emoji_id("emoji_profile"), "👤")
     chan_ic = tg_emoji(get_emoji_id("emoji_channel"), "📣")
     nf_ic = tg_emoji(get_emoji_id("emoji_netflix"), "🎬")
+    wave_ic = tg_emoji(get_emoji_id("emoji_wave"), "👋")
+    wallet_ic = tg_emoji(get_emoji_id("emoji_wallet"), "💳")
 
     return (
         f"{shop_ic} <b>Welcome to the Account Shop</b>\n\n"
-        f"👋 <b>Hey {name}</b>\n"
+        f"{wave_ic} <b>Hey {name}</b>\n"
         "<i>Premium products. Fast delivery. Best prices.</i>\n\n"
         "<blockquote>"
         f"{shop_ic} <b>Shop:</b> browse and buy\n"
@@ -275,7 +279,7 @@ def build_home_text(user, balance: Decimal) -> str:
         "</blockquote>\n\n"
         f'Terms of Service: <a href="{tos_url}">Read here</a>\n\n'
         f"{nf_ic} <b>Made By:</b> @mizu221\n"
-        f"💳 <b>Wallet Balance:</b> <code>${balance:.2f} USD</code>\n\n"
+        f"{wallet_ic} <b>Wallet Balance:</b> <code>${balance:.2f} USD</code>\n\n"
         "<i>Choose an option below to continue.</i>"
     )
 
@@ -467,6 +471,41 @@ async def qris_deposit_done(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
 
 async def deposit_bep20(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    await query.answer()
+
+    warn_ic = tg_emoji(get_emoji_id("emoji_warn"), "⚠️")
+    dep_ic = tg_emoji(get_emoji_id("emoji_deposit"), "💰")
+    check_ic = tg_emoji(get_emoji_id("emoji_check"), "✅")
+    check_id = get_emoji_id("emoji_check")
+
+    text = (
+        f"{warn_ic} <b>Exact amount confirmation</b>\n\n"
+        "<blockquote>"
+        f"{dep_ic} <b>Deposit</b>\n"
+        "• <b>Method:</b> USDT / USDC / BNB (BEP20)\n"
+        "• <b>Network:</b> BNB Smart Chain (BEP20)"
+        "</blockquote>\n\n"
+        f"{check_ic} <b>Pay on the next screen</b> so your transaction hash can be verified automatically.\n\n"
+        f"{warn_ic} <b>Wrong network or failed tx = delay.</b>\n"
+        "<i>Make sure you send on BNB Smart Chain (BEP20) and paste the valid <code>0x...</code> transaction hash on the next step.</i>"
+    )
+    keyboard = InlineKeyboardMarkup([
+        [
+            styled_btn(
+                "Okay I understand" if check_id else "✅ Okay I understand",
+                callback_data="bep20_confirm_ok",
+                style="success",
+                icon_emoji_id=check_id,
+            )
+        ],
+        [styled_btn("⬅️ Back", callback_data="menu_deposit", style="danger")],
+    ])
+    await query.edit_message_text(text, parse_mode="HTML", reply_markup=keyboard)
+    return ConversationHandler.END
+
+
+async def bep20_confirm_ok(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     query = update.callback_query
     await query.answer()
 
@@ -742,14 +781,18 @@ async def cmd_setemojis(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     if not ids:
         await update.message.reply_text(
-            "Send <code>/setemojis</code> along with up to 6 Premium emojis in one message (or reply to a message with them).\n\n"
+            "Send <code>/setemojis</code> along with up to 10 Premium emojis in one message (or reply to a message with them).\n\n"
             "<b>Order:</b>\n"
             "1. Shop\n"
             "2. My Profile\n"
             "3. Deposit\n"
             "4. Support\n"
             "5. Netflix\n"
-            "6. Channel",
+            "6. Channel\n"
+            "7. Hand wave (Hey)\n"
+            "8. Wallet\n"
+            "9. Check (Okay)\n"
+            "10. Warning",
             parse_mode="HTML",
         )
         return
@@ -893,7 +936,7 @@ async def cmd_adminhelp(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
     await update.message.reply_text(
         "🛠 <b>Admin Commands</b>\n\n"
-        "• <code>/setemojis</code> + 6 Premium emojis — Save custom icons (Shop, Profile, Deposit, Support, Netflix, Channel)\n"
+        "• <code>/setemojis</code> + up to 10 Premium emojis — Save custom icons\n"
         "• <code>/setprice 5.00</code> — Set Netflix Monthly price\n"
         "• <code>/setchannel https://t.me/yourchannel</code> — Set Channel link\n"
         "• <code>/addaccount email:pass</code> — Add 1 Netflix account\n"
@@ -916,7 +959,7 @@ def main() -> None:
     conv_handler = ConversationHandler(
         entry_points=[
             CommandHandler("start", start),
-            CallbackQueryHandler(deposit_bep20, pattern="^deposit_bep20$"),
+            CallbackQueryHandler(bep20_confirm_ok, pattern="^bep20_confirm_ok$"),
             CommandHandler("addbulk", cmd_addbulk_start),
         ],
         states={
@@ -944,6 +987,7 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(menu_profile, pattern="^menu_profile$"))
     app.add_handler(CallbackQueryHandler(menu_deposit, pattern="^menu_deposit$"))
     app.add_handler(CallbackQueryHandler(menu_support, pattern="^menu_support$"))
+    app.add_handler(CallbackQueryHandler(deposit_bep20, pattern="^deposit_bep20$"))
     app.add_handler(CallbackQueryHandler(deposit_qris, pattern="^deposit_qris$"))
     app.add_handler(CallbackQueryHandler(qris_deposit_done, pattern="^qris_deposit_done$"))
     app.add_handler(CallbackQueryHandler(buy_netflix_monthly, pattern="^buy_netflix_monthly$"))
