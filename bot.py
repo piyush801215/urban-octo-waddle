@@ -1,4 +1,3 @@
-
 import html
 import os
 import re
@@ -931,6 +930,38 @@ async def cmd_stock(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     )
 
 
+async def cmd_errors(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update):
+        return
+    with psycopg.connect(DATABASE_URL) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, email, status, last_error FROM netflix_accounts ORDER BY id DESC LIMIT 5"
+            )
+            rows = cur.fetchall()
+    if not rows:
+        await update.message.reply_text("No rows in netflix_accounts.")
+        return
+    lines = [
+        f"• <b>#{r[0]}</b> <code>{html.escape(r[1])}</code> [{r[2]}]\n  <code>{html.escape(str(r[3] or 'None'))}</code>"
+        for r in rows
+    ]
+    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+
+
+async def cmd_resetstock(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update):
+        return
+    with psycopg.connect(DATABASE_URL) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE netflix_accounts SET status = 'available', last_error = NULL WHERE status IN ('invalid', 'checking')"
+            )
+            count = cur.rowcount
+        conn.commit()
+    await update.message.reply_text(f"✅ Reset <b>{count}</b> account(s) back to <code>available</code>.", parse_mode="HTML")
+
+
 async def cmd_adminhelp(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_admin(update):
         return
@@ -942,6 +973,8 @@ async def cmd_adminhelp(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "• <code>/addaccount email:pass</code> — Add 1 Netflix account\n"
         "• <code>/addbulk</code> — Paste multiple <code>email:pass</code> lines\n"
         "• <code>/stock</code> — View available/sold/invalid counts\n"
+        "• <code>/errors</code> — View last_error for recent accounts\n"
+        "• <code>/resetstock</code> — Reset invalid/checking accounts to available\n"
         "• <code>/addbalance &lt;user_id&gt; &lt;amount&gt;</code> — Credit user wallet",
         parse_mode="HTML",
     )
@@ -981,6 +1014,8 @@ def main() -> None:
     app.add_handler(CommandHandler("addbalance", cmd_addbalance))
     app.add_handler(CommandHandler("addaccount", cmd_addaccount))
     app.add_handler(CommandHandler("stock", cmd_stock))
+    app.add_handler(CommandHandler("errors", cmd_errors))
+    app.add_handler(CommandHandler("resetstock", cmd_resetstock))
     app.add_handler(CommandHandler("admin", cmd_adminhelp))
 
     app.add_handler(CallbackQueryHandler(menu_shop, pattern="^menu_shop$"))
