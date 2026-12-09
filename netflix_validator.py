@@ -17,6 +17,25 @@ def _parse_proxy_config() -> dict | None:
     if not raw:
         return None
 
+    # Handle "host:port:username:password" or "host:port" without scheme
+    if "://" not in raw and "@" not in raw:
+        parts = raw.split(":")
+        if len(parts) == 4:
+            host, port, user, pwd = parts
+            return {
+                "server": f"http://{host.strip()}:{port.strip()}",
+                "username": PROXY_USERNAME or user.strip(),
+                "password": PROXY_PASSWORD or pwd.strip(),
+            }
+        if len(parts) == 2:
+            host, port = parts
+            cfg = {"server": f"http://{host.strip()}:{port.strip()}"}
+            if PROXY_USERNAME:
+                cfg["username"] = PROXY_USERNAME
+            if PROXY_PASSWORD:
+                cfg["password"] = PROXY_PASSWORD
+            return cfg
+
     candidate = raw if "://" in raw else f"http://{raw}"
     parsed = urlparse(candidate)
 
@@ -51,6 +70,18 @@ async def _find_visible_input(page, selectors: list[str], timeout_ms: int = 8000
     return None
 
 
+async def _fill_input_safely(locator, value: str) -> None:
+    try:
+        await locator.scroll_into_view_if_needed(timeout=5000)
+    except Exception:
+        pass
+    try:
+        await locator.fill(value, timeout=8000)
+    except Exception:
+        await locator.click(force=True, timeout=8000)
+        await locator.fill(value, timeout=8000)
+
+
 async def _submit_form(page) -> None:
     btn_selectors = [
         'button[type="submit"]',
@@ -64,7 +95,10 @@ async def _submit_form(page) -> None:
         btn = page.locator(sel).first
         try:
             if await btn.count() > 0 and await btn.is_visible():
-                await btn.click(timeout=5000)
+                try:
+                    await btn.click(timeout=5000)
+                except Exception:
+                    await btn.click(force=True, timeout=5000)
                 return
         except Exception:
             continue
@@ -122,8 +156,7 @@ async def _run_signin_attempt(p, email: str, password: str, proxy_cfg: dict | No
             snippet = " ".join((await page.inner_text("body")).split())[:180]
             return False, f"No email field on {page.url} | {snippet}"
 
-        await email_input.click()
-        await email_input.fill(email)
+        await _fill_input_safely(email_input, email)
         await _submit_form(page)
         await page.wait_for_timeout(2500)
 
@@ -132,14 +165,15 @@ async def _run_signin_attempt(p, email: str, password: str, proxy_cfg: dict | No
             [
                 'input[name="password"]',
                 'input[data-uia="password-field"]',
+                'input[data-uia="field-password"]',
                 'input[autocomplete="current-password"]',
+                'input[autocomplete="password"]',
                 'input[type="password"]',
             ],
-            timeout_ms=3500,
+            timeout_ms=5000,
         )
         if pw_input and password:
-            await pw_input.click()
-            await pw_input.fill(password)
+            await _fill_input_safely(pw_input, password)
             await _submit_form(page)
             await page.wait_for_timeout(3000)
 
