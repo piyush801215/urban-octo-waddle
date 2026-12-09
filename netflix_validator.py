@@ -90,7 +90,7 @@ async def _type_humanly(locator, value: str) -> None:
         await locator.fill("", timeout=5000)
     except Exception:
         pass
-    await locator.press_sequentially(value, delay=random.randint(65, 135))
+    await locator.press_sequentially(value, delay=random.randint(70, 140))
     await _human_sleep(0.5, 1.2)
 
 
@@ -138,6 +138,7 @@ async def _run_signin_attempt(p, email: str, password: str, proxy_cfg: dict | No
             proxy=proxy_cfg,
             viewport={"width": 1366, "height": 768},
             locale="en-US",
+            timezone_id="America/New_York",
             user_agent=(
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                 "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -150,8 +151,15 @@ async def _run_signin_attempt(p, email: str, password: str, proxy_cfg: dict | No
         page = await context.new_page()
         page.set_default_timeout(25000)
 
-        print(f"[validator] Navigating to netflix.com/signin for {email}", flush=True)
-        await page.goto("https://www.netflix.com/signin", wait_until="domcontentloaded", timeout=35000)
+        print("[validator] Warmup: visiting netflix.com home first...", flush=True)
+        try:
+            await page.goto("https://www.netflix.com/", wait_until="domcontentloaded", timeout=25000)
+            await _human_sleep(2.0, 3.5)
+        except Exception as warm_err:
+            print(f"[validator] Warmup note: {warm_err}", flush=True)
+
+        print(f"[validator] Navigating to netflix.com/login for {email}", flush=True)
+        await page.goto("https://www.netflix.com/login", wait_until="domcontentloaded", timeout=35000)
         await _human_sleep(2.5, 4.5)
 
         email_input = await _find_visible_input(
