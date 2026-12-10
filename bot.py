@@ -1,4 +1,10 @@
+import asyncio
+import email as email_lib
+from email.header import decode_header
+from email.utils import parsedate_to_datetime
+from datetime import datetime, timezone, timedelta
 import html
+import imaplib
 import os
 import re
 from decimal import Decimal
@@ -26,13 +32,18 @@ BEP20_WALLET = os.environ.get("BEP20_WALLET", "0xYourBEP20WalletAddressHere").lo
 QRIS_IMAGE_URL = os.environ.get("QRIS_IMAGE_URL", "")
 BSC_RPC_URL = os.environ.get("BSC_RPC_URL", "https://bsc-dataseed.binance.org/")
 
+# IMAP Settings for Gmail (use a Google App Password, not your main password)
+IMAP_HOST = os.environ.get("IMAP_HOST", "imap.gmail.com").strip()
+IMAP_EMAIL = os.environ.get("IMAP_EMAIL", "").strip()
+IMAP_APP_PASSWORD = os.environ.get("IMAP_APP_PASSWORD", "").strip()
+
 TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
 KNOWN_TOKENS = {
     "0x55d398326f99059ff775485246999027b3197955": ("USDT", 18, True),
     "0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d": ("USDC", 18, True),
 }
 
-WAITING_DEPOSIT_TX, WAITING_BULK_ACCOUNTS = 1, 2
+WAITING_DEPOSIT_TX, WAITING_BULK_ACCOUNTS, WAITING_MAIL_LOOKUP = 1, 2, 3
 
 EMOJI_SETTING_KEYS = [
     "emoji_shop",      # 1
@@ -54,6 +65,21 @@ def init_db() -> None:
     with psycopg.connect(DATABASE_URL) as conn:
         with conn.cursor() as cur:
             cur.execute(sql)
+            # Auto-add 30-day email access expiry column if not present
+            cur.execute(
+                """
+                ALTER TABLE netflix_accounts
+                ADD COLUMN IF NOT EXISTS access_expires_at TIMESTAMPTZ
+                """
+            )
+            # Backfill existing sold accounts that don't have an expiry yet
+            cur.execute(
+                """
+                UPDATE netflix_accounts
+                SET access_expires_at = COALESCE(sold_at, NOW()) + INTERVAL '30 days'
+                WHERE status = 'sold' AND access_expires_at IS NULL
+                """
+            )
             cur.execute(
                 """
                 INSERT INTO bot_settings (key, value)
@@ -194,6 +220,187 @@ def add_single_account(email: str, password: str) -> tuple[bool, str]:
         return False, f"DB error for <code>{html.escape(email)}</code>: {html.escape(str(e))}"
 
 
+# --- UNIVERSAL IMAP FILTER (SIGN-IN, VERIFICATION, PASSWORD RESET, HOUSEHOLD) ---
+
+def _decode_mime_header(value: str) -> str:
+    if not value:
+        return ""
+    parts = decode_header(value)
+    decoded = []
+    for part, charset in parts:
+        if isinstance(part, bytes):
+            decoded.append(part.decode(charset or "utf-8", errors="replace"))
+        else:
+            decoded.append(part)
+    return "".join(decoded)
+
+
+def _extract_email_body(msg) -> str:
+    text_parts = []
+    html_parts = []
+    if msg.is_multipart():
+        for part in msg.walk():
+            ctype = part.get_content_type()
+            disp = str(part.get("Content-Disposition") or "")
+            if "attachment" in disp:
+                continue
+            payload = part.get_payload(decode=True)
+            if not payload:
+                continue
+            charset = part.get_content_charset() or "utf-8"
+            decoded = payload.decode(charset, errors="replace")
+            if ctype == "text/plain":
+                text_parts.append(decoded)
+            elif ctype == "text/html":
+                html_parts.append(decoded)
+    else:
+        payload = msg.get_payload(decode=True)
+        if payload:
+            charset = msg.get_content_charset() or "utf-8"
+            decoded = payload.decode(charset, errors="replace")
+            if msg.get_content_type() == "text/html":
+                html_parts.append(decoded)
+            else:
+                text_parts.append(decoded)
+    return "\n".join(text_parts) + "\n" + "\n".join(html_parts)
+
+
+def fetch_netflix_mail_sync(target_email: str, max_age_minutes: int = 20) -> tuple[bool, str, str]:
+    """
+    Returns (ok, category_label, formatted_html_message).
+    Checks forwarded/catch-all emails in main Gmail IMAP for:
+    - Household / Temporary Access / Travel verification links
+    - Password Reset links
+    - Sign-In / Verification codes (4-6 digits)
+    """
+    if not IMAP_EMAIL or not IMAP_APP_PASSWORD:
+        return False, "Not Configured", "IMAP is not configured by the admin yet."
+
+    target_lower = target_email.strip().lower()
+    cutoff = datetime.now(timezone.utc) - timedelta(minutes=max_age_minutes)
+
+    try:
+        mail = imaplib.IMAP4_SSL(IMAP_HOST, 993)
+        mail.login(IMAP_EMAIL, IMAP_APP_PASSWORD)
+        mail.select("INBOX", readonly=True)
+
+        # Fetch latest 25 emails so forwarded mails (even if From header changes) are caught
+        status, data = mail.search(None, "ALL")
+        if status != "OK" or not data or not data[0]:
+            mail.logout()
+            return False, "Empty Inbox", "No recent emails found."
+
+        msg_ids = data[0].split()[-25:]
+        for msg_id in reversed(msg_ids):
+            status, msg_data = mail.fetch(msg_id, "(RFC822)")
+            if status != "OK" or not msg_data or not isinstance(msg_data[0], tuple):
+                continue
+
+            msg = email_lib.message_from_bytes(msg_data[0][1])
+
+            # Check timestamp first
+            date_hdr = msg.get("Date")
+            if date_hdr:
+                try:
+                    msg_dt = parsedate_to_datetime(date_hdr)
+                    if msg_dt.tzinfo is None:
+                        msg_dt = msg_dt.replace(tzinfo=timezone.utc)
+                    if msg_dt < cutoff:
+                        continue
+                except Exception:
+                    pass
+
+            from_hdr = _decode_mime_header(msg.get("From", "")).lower()
+            subject = _decode_mime_header(msg.get("Subject", ""))
+            subject_lower = subject.lower()
+
+            # Check recipient headers (direct, Gmail forwarding, or custom domain catch-all)
+            recipients = " ".join(
+                filter(
+                    None,
+                    [
+                        msg.get("To", ""),
+                        msg.get("Delivered-To", ""),
+                        msg.get("X-Original-To", ""),
+                        msg.get("X-Forwarded-To", ""),
+                        msg.get("Cc", ""),
+                    ],
+                )
+            ).lower()
+
+            body = _extract_email_body(msg)
+            body_lower = body.lower()
+
+            # Must be related to Netflix and match target email (in headers or forwarded body)
+            if "netflix" not in from_hdr and "netflix" not in subject_lower and "netflix.com" not in body_lower:
+                continue
+            if target_lower not in recipients and target_lower not in body_lower:
+                continue
+
+            plain = re.sub(r"<[^>]+>", " ", body)
+            plain = " ".join(plain.split())
+
+            # 1. Household / Temporary Access / Travel Verification Link
+            hh_match = re.search(
+                r"https://www\.netflix\.com/(?:account/travel/verify|account/update-primary-location|household)[^\s\"'<>]+",
+                body,
+                re.IGNORECASE,
+            )
+            if hh_match:
+                clean_link = html.unescape(hh_match.group(0))
+                mail.logout()
+                return True, "Household / Travel Link", (
+                    f"🏠 <b>Netflix Household / Access Link</b>\n"
+                    f"📧 Account: <code>{html.escape(target_email)}</code>\n"
+                    f"<i>Subject: {html.escape(subject)}</i>\n\n"
+                    f'<a href="{html.escape(clean_link, quote=True)}">Tap here to approve / get code</a>'
+                )
+
+            # 2. Password Reset Link
+            reset_match = re.search(
+                r"https://www\.netflix\.com/(?:password|LoginHelp)[^\s\"'<>]+",
+                body,
+                re.IGNORECASE,
+            )
+            if reset_match or "reset" in subject_lower or "password" in subject_lower:
+                if reset_match:
+                    clean_link = html.unescape(reset_match.group(0))
+                    mail.logout()
+                    return True, "Password Reset Link", (
+                        f"🔑 <b>Netflix Password Reset Link</b>\n"
+                        f"📧 Account: <code>{html.escape(target_email)}</code>\n"
+                        f"<i>Subject: {html.escape(subject)}</i>\n\n"
+                        f'<a href="{html.escape(clean_link, quote=True)}">Tap here to reset password</a>'
+                    )
+
+            # 3. Sign-In Code / Verification Code (4 to 6 digits)
+            code_match = re.search(
+                r"(?:code|sign-in|sign in|verify|verification|passcode|one-time)[^0-9]{0,50}\b(\d{4,6})\b",
+                plain,
+                re.IGNORECASE,
+            )
+            if not code_match:
+                code_match = re.search(r"\b(\d{4})\b", plain)
+            if code_match:
+                code = code_match.group(1)
+                mail.logout()
+                return True, "Sign-In / Verification Code", (
+                    f"🔐 <b>Netflix Sign-In / Verification Code</b>\n"
+                    f"📧 Account: <code>{html.escape(target_email)}</code>\n"
+                    f"<i>Subject: {html.escape(subject)}</i>\n\n"
+                    f"Code: <code>{code}</code>"
+                )
+
+        mail.logout()
+        return False, "Not Found", (
+            f"⏳ No recent Netflix code or link found for <code>{html.escape(target_email)}</code> "
+            f"in the last {max_age_minutes} minutes.\n\n"
+            "Request the code/link on Netflix, wait 10–15 seconds, and try again."
+        )
+    except Exception as e:
+        return False, "IMAP Error", f"⚠️ IMAP check failed: {html.escape(str(e))}"
+
+
 async def get_bnb_usd_price(client: httpx.AsyncClient) -> Decimal | None:
     try:
         resp = await client.get("https://api.binance.com/api/v3/ticker/price?symbol=BNBUSDT")
@@ -218,6 +425,13 @@ def home_keyboard() -> InlineKeyboardMarkup:
                 callback_data="menu_shop",
                 style="primary",
                 icon_emoji_id=shop_id,
+            )
+        ],
+        [
+            styled_btn(
+                "📧 Get Mail Code / HH",
+                callback_data="menu_mail_lookup",
+                style="primary",
             )
         ],
         [
@@ -270,6 +484,7 @@ def build_home_text(user, balance: Decimal) -> str:
         "<i>Premium products. Fast delivery. Best prices.</i>\n\n"
         "<blockquote>"
         f"{shop_ic} <b>Shop:</b> browse and buy\n"
+        "📧 <b>Get Mail Code / HH:</b> sign-in, reset &amp; household codes\n"
         f"{dep_ic} <b>Deposit:</b> add funds\n"
         f"{prof_ic} <b>My Profile:</b> balance and orders"
         "</blockquote>\n\n"
@@ -305,6 +520,170 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     return ConversationHandler.END
 
 
+async def menu_mail_lookup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    await query.answer()
+
+    text = (
+        "📧 <b>Email Access — Get Code / Link</b>\n\n"
+        "Type and send the <b>account email</b> you purchased (e.g. <code>rex867@gmail.com</code>).\n\n"
+        "Supported automatically:\n"
+        "• 🔐 Sign-In Code\n"
+        "• ✅ Verification Code\n"
+        "• 🏠 Household / Temporary Access Link\n"
+        "• 🔑 Password Reset Link\n\n"
+        "<i>Email access is active for 30 days from purchase (renewable via admin).</i>"
+    )
+    keyboard = InlineKeyboardMarkup([[styled_btn("❌ Cancel", callback_data="back_home", style="danger")]])
+    await query.edit_message_text(text, parse_mode="HTML", reply_markup=keyboard)
+    return WAITING_MAIL_LOOKUP
+
+
+async def _run_mail_check_and_notify(
+    *,
+    user,
+    acc_id: int,
+    acc_email: str,
+    expires_at,
+    reply_target,
+    context: ContextTypes.DEFAULT_TYPE,
+) -> None:
+    now = datetime.now(timezone.utc)
+    if expires_at is not None:
+        exp_dt = expires_at if expires_at.tzinfo else expires_at.replace(tzinfo=timezone.utc)
+        if exp_dt < now:
+            await reply_target.reply_text(
+                f"⛔ <b>Email Access Expired</b>\n\n"
+                f"Your 30-day mail access for <code>{html.escape(acc_email)}</code> expired on "
+                f"<b>{exp_dt.strftime('%Y-%m-%d')}</b>.\n"
+                f"Contact <b>@{html.escape(ADMIN_USERNAME)}</b> to renew your account &amp; mail access.",
+                parse_mode="HTML",
+                reply_markup=back_home_keyboard(),
+            )
+            return
+
+    checking = await reply_target.reply_text(
+        f"🔍 Checking inbox for <code>{html.escape(acc_email)}</code>...",
+        parse_mode="HTML",
+    )
+
+    try:
+        ok, category, result_msg = await asyncio.wait_for(
+            asyncio.to_thread(fetch_netflix_mail_sync, acc_email, 20),
+            timeout=25.0,
+        )
+    except asyncio.TimeoutError:
+        ok, category, result_msg = False, "Timeout", "⏳ Inbox check timed out. Please try again in a few seconds."
+
+    await checking.edit_text(
+        result_msg,
+        parse_mode="HTML",
+        disable_web_page_preview=True,
+        reply_markup=InlineKeyboardMarkup([
+            [styled_btn("🔄 Check Again", callback_data=f"get_code_{acc_id}", style="primary")],
+            [styled_btn("⬅️ Main Menu", callback_data="back_home")],
+        ]),
+    )
+
+    # Notify admin on the same bot
+    try:
+        status_icon = "✅" if ok else "⚠️"
+        await context.bot.send_message(
+            chat_id=ADMIN_CHAT_ID,
+            text=(
+                f"📬 <b>Mail Access Request</b>\n"
+                f"User: {html.escape(user.full_name)} (@{html.escape(user.username or 'N/A')}, ID: <code>{user.id}</code>)\n"
+                f"Account: <code>{html.escape(acc_email)}</code>\n"
+                f"Result: {status_icon} <b>{html.escape(category)}</b>"
+            ),
+            parse_mode="HTML",
+        )
+    except Exception:
+        pass
+
+
+async def receive_mail_lookup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    typed_email = update.message.text.strip().lower()
+    user = update.effective_user
+
+    if "@" not in typed_email or " " in typed_email:
+        await update.message.reply_text(
+            "⚠️ Please send a valid email address (e.g. <code>rex867@gmail.com</code>) or /cancel.",
+            parse_mode="HTML",
+        )
+        return WAITING_MAIL_LOOKUP
+
+    with psycopg.connect(DATABASE_URL) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, email, access_expires_at
+                FROM netflix_accounts
+                WHERE LOWER(email) = %s AND sold_to_telegram_id = %s
+                LIMIT 1
+                """,
+                (typed_email, user.id),
+            )
+            row = cur.fetchone()
+
+    if not row:
+        await update.message.reply_text(
+            f"❌ <code>{html.escape(typed_email)}</code> was not found in your purchased accounts.\n"
+            "Make sure you typed the exact email you bought, or tap /start.",
+            parse_mode="HTML",
+            reply_markup=back_home_keyboard(),
+        )
+        return ConversationHandler.END
+
+    acc_id, acc_email, expires_at = row
+    await _run_mail_check_and_notify(
+        user=user,
+        acc_id=acc_id,
+        acc_email=acc_email,
+        expires_at=expires_at,
+        reply_target=update.message,
+        context=context,
+    )
+    return ConversationHandler.END
+
+
+async def handle_get_code(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer("Checking inbox...")
+    user = query.from_user
+
+    try:
+        acc_id = int(query.data.split("get_code_", 1)[1])
+    except Exception:
+        return
+
+    with psycopg.connect(DATABASE_URL) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT email, access_expires_at
+                FROM netflix_accounts
+                WHERE id = %s AND sold_to_telegram_id = %s
+                """,
+                (acc_id, user.id),
+            )
+            row = cur.fetchone()
+
+    if not row:
+        await query.message.reply_text("❌ Account not found or does not belong to you.")
+        return
+
+    acc_email, expires_at = row
+    await _run_mail_check_and_notify(
+        user=user,
+        acc_id=acc_id,
+        acc_email=acc_email,
+        expires_at=expires_at,
+        reply_target=query.message,
+        context=context,
+    )
+
+
 async def menu_profile(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     await query.answer()
@@ -326,6 +705,7 @@ async def menu_profile(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         f"• <b>Total Orders:</b> <b>{order_count}</b>"
     )
     keyboard = InlineKeyboardMarkup([
+        [styled_btn("📦 My Orders & Mail Access", callback_data="menu_orders", style="primary")],
         [
             styled_btn(
                 "Deposit Funds" if dep_id else "💰 Deposit Funds",
@@ -339,6 +719,73 @@ async def menu_profile(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await query.edit_message_text(text, parse_mode="HTML", reply_markup=keyboard)
 
 
+async def menu_orders(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+    user = query.from_user
+
+    with psycopg.connect(DATABASE_URL) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT o.id, o.product_name, o.amount_usd, a.id, a.email, a.password, a.access_expires_at
+                FROM orders o
+                JOIN netflix_accounts a ON o.account_id = a.id
+                WHERE o.telegram_id = %s
+                ORDER BY o.id DESC
+                LIMIT 5
+                """,
+                (user.id,),
+            )
+            rows = cur.fetchall()
+
+    if not rows:
+        await query.edit_message_text(
+            "📦 <b>My Orders</b>\n\nYou haven't placed any orders yet.",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([
+                [styled_btn("🛍 Go to Shop", callback_data="menu_shop", style="primary")],
+                [styled_btn("⬅️ Back to Profile", callback_data="menu_profile")],
+            ]),
+        )
+        return
+
+    now = datetime.now(timezone.utc)
+    lines = ["📦 <b>Your Recent Orders</b>\n"]
+    buttons = []
+    for order_id, prod_name, amt, acc_id, acc_email, raw_pwd, exp_at in rows:
+        clean_pwd = raw_pwd.split("|", 1)[0].strip()
+        exp_str = "Active"
+        if exp_at:
+            exp_dt = exp_at if exp_at.tzinfo else exp_at.replace(tzinfo=timezone.utc)
+            if exp_dt < now:
+                exp_str = f"Expired ({exp_dt.strftime('%Y-%m-%d')})"
+            else:
+                days_left = max(0, (exp_dt - now).days)
+                exp_str = f"{days_left}d left (until {exp_dt.strftime('%Y-%m-%d')})"
+
+        lines.append(
+            f"• <b>#{order_id}</b> — {html.escape(prod_name)} (<code>${Decimal(str(amt)):.2f}</code>)\n"
+            f"  📧 <code>{html.escape(acc_email)}</code>\n"
+            f"  🔑 <code>{html.escape(clean_pwd)}</code>\n"
+            f"  ⏳ Mail Access: <b>{exp_str}</b>\n"
+        )
+        buttons.append([
+            styled_btn(
+                f"🔐 Get Code: {acc_email[:22]}",
+                callback_data=f"get_code_{acc_id}",
+                style="primary",
+            )
+        ])
+
+    buttons.append([styled_btn("⬅️ Back to Profile", callback_data="menu_profile")])
+    await query.edit_message_text(
+        "\n".join(lines),
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(buttons),
+    )
+
+
 async def menu_support(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     await query.answer()
@@ -347,7 +794,7 @@ async def menu_support(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     sup_ic = tg_emoji(sup_id, "🆘")
     text = (
         f"{sup_ic} <b>Customer Support</b>\n\n"
-        "Need help with a deposit, order, or account issue?\n"
+        "Need help with a deposit, order, renewal, or account issue?\n"
         f"Contact our admin directly: <b>@{html.escape(ADMIN_USERNAME)}</b>"
     )
     keyboard = InlineKeyboardMarkup([
@@ -385,6 +832,7 @@ async def menu_shop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "<blockquote>"
         f"• <b>Price:</b> <code>${price:.2f} USD</code>\n"
         f"• <b>In Stock:</b> <code>{avail}</code>\n"
+        "• <b>Includes:</b> 30-day Mail Access (Sign-In, HH, Reset)\n"
         f"• <b>Your Wallet:</b> <code>${balance:.2f} USD</code>"
         "</blockquote>\n\n"
         "Tap below to buy using your wallet balance:"
@@ -694,7 +1142,15 @@ async def buy_netflix_monthly(update: Update, context: ContextTypes.DEFAULT_TYPE
                 )
             conn.commit()
 
-        is_ok, reason = await check_netflix_credentials(email, password)
+        try:
+            is_ok, reason = await asyncio.wait_for(
+                check_netflix_credentials(email, password),
+                timeout=35.0,
+            )
+        except asyncio.TimeoutError:
+            is_ok, reason = False, "Validation timed out after 35s"
+        except Exception as exc:
+            is_ok, reason = False, f"Validation error: {type(exc).__name__}: {exc}"
 
         with psycopg.connect(DATABASE_URL) as conn:
             with conn.cursor() as cur:
@@ -702,7 +1158,12 @@ async def buy_netflix_monthly(update: Update, context: ContextTypes.DEFAULT_TYPE
                     cur.execute(
                         """
                         UPDATE netflix_accounts
-                        SET status = 'sold', sold_to_telegram_id = %s, sold_at = NOW(), last_checked_at = NOW(), last_error = NULL
+                        SET status = 'sold',
+                            sold_to_telegram_id = %s,
+                            sold_at = NOW(),
+                            access_expires_at = NOW() + INTERVAL '30 days',
+                            last_checked_at = NOW(),
+                            last_error = NULL
                         WHERE id = %s
                         """,
                         (user.id, acc_id),
@@ -716,7 +1177,7 @@ async def buy_netflix_monthly(update: Update, context: ContextTypes.DEFAULT_TYPE
                     )
                     conn.commit()
                     clean_password = password.split("|", 1)[0].strip()
-                    assigned_account = {"email": email, "password": clean_password}
+                    assigned_account = {"id": acc_id, "email": email, "password": clean_password}
                     break
                 else:
                     cur.execute(
@@ -734,9 +1195,14 @@ async def buy_netflix_monthly(update: Update, context: ContextTypes.DEFAULT_TYPE
         await status_msg.edit_text(
             f"{nf_ic} <b>Netflix Monthly Delivered!</b>\n\n"
             f"📧 Email: <code>{html.escape(assigned_account['email'])}</code>\n"
-            f"🔑 Password: <code>{html.escape(assigned_account['password'])}</code>",
+            f"🔑 Password: <code>{html.escape(assigned_account['password'])}</code>\n"
+            f"⏳ Mail Access: <b>30 Days</b> (Sign-In, Verification, HH &amp; Reset)\n\n"
+            "<i>Tap below or use 'Get Mail Code / HH' on the main menu anytime to fetch codes for this email.</i>",
             parse_mode="HTML",
-            reply_markup=back_home_keyboard(),
+            reply_markup=InlineKeyboardMarkup([
+                [styled_btn("🔐 Get Code / HH / Reset", callback_data=f"get_code_{assigned_account['id']}", style="primary")],
+                [styled_btn("⬅️ Main Menu", callback_data="back_home", style="success")],
+            ]),
         )
         await context.bot.send_message(
             chat_id=ADMIN_CHAT_ID,
@@ -744,7 +1210,8 @@ async def buy_netflix_monthly(update: Update, context: ContextTypes.DEFAULT_TYPE
                 "🎬 <b>Netflix Monthly Sold</b>\n"
                 f"User: <code>{user.id}</code> (@{html.escape(user.username or 'N/A')})\n"
                 f"Account: <code>{html.escape(assigned_account['email'])}</code>\n"
-                f"Paid: <code>${price:.2f} USD</code> (Wallet)"
+                f"Paid: <code>${price:.2f} USD</code> (Wallet)\n"
+                f"Mail Access: <b>30 days</b>"
             ),
             parse_mode="HTML",
         )
@@ -758,9 +1225,12 @@ async def buy_netflix_monthly(update: Update, context: ContextTypes.DEFAULT_TYPE
             conn.commit()
 
         await status_msg.edit_text(
-            f"⚠️ No valid Netflix accounts were in stock. <b>${price:.2f} USD</b> has been refunded to your wallet.",
+            f"⚠️ No valid Netflix accounts were in stock. <b>${price:.2f} USD</b> has been automatically refunded to your wallet.",
             parse_mode="HTML",
-            reply_markup=back_home_keyboard(),
+            reply_markup=InlineKeyboardMarkup([
+                [styled_btn("🛍 Back to Shop", callback_data="menu_shop", style="primary")],
+                [styled_btn("🆘 Contact Support", callback_data="menu_support", style="success")],
+            ]),
         )
         await context.bot.send_message(
             chat_id=ADMIN_CHAT_ID,
@@ -770,6 +1240,70 @@ async def buy_netflix_monthly(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 
 # --- ADMIN COMMANDS ---
+
+async def cmd_renew(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update):
+        return
+    if not context.args:
+        await update.message.reply_text(
+            "Usage: <code>/renew &lt;email&gt; [days]</code>\nExample: <code>/renew rex867@gmail.com 30</code>",
+            parse_mode="HTML",
+        )
+        return
+
+    target_email = context.args[0].strip().lower()
+    days = 30
+    if len(context.args) >= 2:
+        try:
+            days = int(context.args[1])
+            if days <= 0:
+                raise ValueError()
+        except ValueError:
+            await update.message.reply_text("⚠️ Days must be a positive number (e.g. 30).")
+            return
+
+    with psycopg.connect(DATABASE_URL) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE netflix_accounts
+                SET access_expires_at = GREATEST(COALESCE(access_expires_at, NOW()), NOW()) + (%s || ' days')::INTERVAL
+                WHERE LOWER(email) = %s AND status = 'sold'
+                RETURNING email, sold_to_telegram_id, access_expires_at
+                """,
+                (str(days), target_email),
+            )
+            row = cur.fetchone()
+        conn.commit()
+
+    if not row:
+        await update.message.reply_text(
+            f"⚠️ Sold account <code>{html.escape(target_email)}</code> not found.",
+            parse_mode="HTML",
+        )
+        return
+
+    acc_email, buyer_id, new_exp = row
+    exp_str = new_exp.strftime("%Y-%m-%d")
+    await update.message.reply_text(
+        f"✅ Renewed mail access for <code>{html.escape(acc_email)}</code> by <b>{days} days</b>.\n"
+        f"New expiry: <b>{exp_str}</b> (Buyer ID: <code>{buyer_id}</code>)",
+        parse_mode="HTML",
+    )
+    if buyer_id:
+        try:
+            await context.bot.send_message(
+                chat_id=buyer_id,
+                text=(
+                    f"✅ <b>Mail Access Renewed!</b>\n\n"
+                    f"Account: <code>{html.escape(acc_email)}</code>\n"
+                    f"Extended by: <b>{days} days</b> (valid until <b>{exp_str}</b>)"
+                ),
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+
 
 async def cmd_setemojis(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_admin(update):
@@ -879,7 +1413,10 @@ async def cmd_addaccount(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return
     raw = " ".join(context.args).strip()
     if ":" not in raw:
-        await update.message.reply_text("Usage: <code>/addaccount email@example.com:password123</code>", parse_mode="HTML")
+        await update.message.reply_text(
+            "Usage: <code>/addaccount email@example.com:password|cookie</code>",
+            parse_mode="HTML",
+        )
         return
     email, password = raw.split(":", 1)
     ok, msg = add_single_account(email, password)
@@ -889,7 +1426,10 @@ async def cmd_addaccount(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 async def cmd_addbulk_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     if not is_admin(update):
         return ConversationHandler.END
-    await update.message.reply_text("📥 Paste <code>email:password</code> lines (one per line), or /cancel:", parse_mode="HTML")
+    await update.message.reply_text(
+        "📥 Paste <code>email:password|cookie</code> lines (one per line), or /cancel:",
+        parse_mode="HTML",
+    )
     return WAITING_BULK_ACCOUNTS
 
 
@@ -931,6 +1471,93 @@ async def cmd_stock(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     )
 
 
+async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update):
+        return
+    with psycopg.connect(DATABASE_URL) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*), COALESCE(SUM(balance_usd), 0) FROM users")
+            user_count, total_wallet = cur.fetchone()
+            cur.execute("SELECT COUNT(*), COALESCE(SUM(amount_usd), 0) FROM deposits")
+            dep_count, total_dep = cur.fetchone()
+            cur.execute("SELECT COUNT(*), COALESCE(SUM(amount_usd), 0) FROM orders")
+            ord_count, total_rev = cur.fetchone()
+    await update.message.reply_text(
+        "📊 <b>Bot Statistics</b>\n\n"
+        f"• <b>Total Users:</b> {user_count}\n"
+        f"• <b>User Wallet Balances:</b> <code>${Decimal(str(total_wallet)):.2f}</code>\n"
+        f"• <b>Total Deposits:</b> {dep_count} (<code>${Decimal(str(total_dep)):.2f}</code>)\n"
+        f"• <b>Total Orders:</b> {ord_count} (<code>${Decimal(str(total_rev)):.2f}</code>)\n"
+        f"• <b>IMAP Configured:</b> {'✅ Yes' if (IMAP_EMAIL and IMAP_APP_PASSWORD) else '❌ No'}",
+        parse_mode="HTML",
+    )
+
+
+async def cmd_user(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update):
+        return
+    if not context.args:
+        await update.message.reply_text("Usage: <code>/user &lt;telegram_id&gt;</code>", parse_mode="HTML")
+        return
+    try:
+        uid = int(context.args[0])
+    except ValueError:
+        await update.message.reply_text("Invalid Telegram ID.")
+        return
+
+    with psycopg.connect(DATABASE_URL) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT telegram_id, username, full_name, balance_usd FROM users WHERE telegram_id = %s",
+                (uid,),
+            )
+            u = cur.fetchone()
+            if not u:
+                await update.message.reply_text(f"User <code>{uid}</code> not found.", parse_mode="HTML")
+                return
+            cur.execute("SELECT COUNT(*) FROM orders WHERE telegram_id = %s", (uid,))
+            ord_cnt = cur.fetchone()[0]
+            cur.execute("SELECT COALESCE(SUM(amount_usd), 0) FROM deposits WHERE telegram_id = %s", (uid,))
+            dep_sum = Decimal(str(cur.fetchone()[0]))
+
+    await update.message.reply_text(
+        "👤 <b>User Info</b>\n\n"
+        f"• <b>ID:</b> <code>{u[0]}</code>\n"
+        f"• <b>Username:</b> @{html.escape(u[1] or 'N/A')}\n"
+        f"• <b>Name:</b> {html.escape(u[2] or 'N/A')}\n"
+        f"• <b>Balance:</b> <code>${Decimal(str(u[3])):.2f}</code>\n"
+        f"• <b>Orders:</b> {ord_cnt}\n"
+        f"• <b>Total Deposited:</b> <code>${dep_sum:.2f}</code>",
+        parse_mode="HTML",
+    )
+
+
+async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update):
+        return
+    msg_text = update.message.text.partition(" ")[2].strip()
+    if not msg_text:
+        await update.message.reply_text("Usage: <code>/broadcast Your message here</code>", parse_mode="HTML")
+        return
+
+    with psycopg.connect(DATABASE_URL) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT telegram_id FROM users")
+            user_ids = [r[0] for r in cur.fetchall()]
+
+    status_msg = await update.message.reply_text(f"📢 Broadcasting to {len(user_ids)} users...")
+    sent, failed = 0, 0
+    for uid in user_ids:
+        try:
+            await context.bot.send_message(chat_id=uid, text=msg_text, parse_mode="HTML")
+            sent += 1
+        except Exception:
+            failed += 1
+        await asyncio.sleep(0.05)
+
+    await status_msg.edit_text(f"📢 Broadcast complete.\n✅ Sent: <b>{sent}</b>\n❌ Failed: <b>{failed}</b>", parse_mode="HTML")
+
+
 async def cmd_errors(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_admin(update):
         return
@@ -968,12 +1595,16 @@ async def cmd_adminhelp(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
     await update.message.reply_text(
         "🛠 <b>Admin Commands</b>\n\n"
+        "• <code>/renew &lt;email&gt; [days]</code> — Extend buyer's mail access (default 30d)\n"
         "• <code>/setemojis</code> + up to 10 Premium emojis — Save custom icons\n"
         "• <code>/setprice 5.00</code> — Set Netflix Monthly price\n"
         "• <code>/setchannel https://t.me/yourchannel</code> — Set Channel link\n"
-        "• <code>/addaccount email:pass</code> — Add 1 Netflix account\n"
-        "• <code>/addbulk</code> — Paste multiple <code>email:pass</code> lines\n"
+        "• <code>/addaccount email:pass|cookie</code> — Add 1 Netflix account\n"
+        "• <code>/addbulk</code> — Paste multiple <code>email:pass|cookie</code> lines\n"
         "• <code>/stock</code> — View available/sold/invalid counts\n"
+        "• <code>/stats</code> — View users, deposits, orders, &amp; IMAP status\n"
+        "• <code>/user &lt;user_id&gt;</code> — Inspect a specific user\n"
+        "• <code>/broadcast &lt;text&gt;</code> — Message all users\n"
         "• <code>/errors</code> — View last_error for recent accounts\n"
         "• <code>/resetstock</code> — Reset invalid/checking accounts to available\n"
         "• <code>/addbalance &lt;user_id&gt; &lt;amount&gt;</code> — Credit user wallet",
@@ -994,11 +1625,13 @@ def main() -> None:
         entry_points=[
             CommandHandler("start", start),
             CallbackQueryHandler(bep20_confirm_ok, pattern="^bep20_confirm_ok$"),
+            CallbackQueryHandler(menu_mail_lookup, pattern="^menu_mail_lookup$"),
             CommandHandler("addbulk", cmd_addbulk_start),
         ],
         states={
             WAITING_DEPOSIT_TX: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_deposit_tx)],
             WAITING_BULK_ACCOUNTS: [MessageHandler(filters.TEXT & ~filters.COMMAND, cmd_addbulk_receive)],
+            WAITING_MAIL_LOOKUP: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_mail_lookup)],
         },
         fallbacks=[
             CommandHandler("start", start),
@@ -1009,18 +1642,24 @@ def main() -> None:
     )
 
     app.add_handler(conv_handler)
+    app.add_handler(CommandHandler("renew", cmd_renew))
     app.add_handler(CommandHandler("setemojis", cmd_setemojis))
     app.add_handler(CommandHandler("setprice", cmd_setprice))
     app.add_handler(CommandHandler("setchannel", cmd_setchannel))
     app.add_handler(CommandHandler("addbalance", cmd_addbalance))
     app.add_handler(CommandHandler("addaccount", cmd_addaccount))
     app.add_handler(CommandHandler("stock", cmd_stock))
+    app.add_handler(CommandHandler("stats", cmd_stats))
+    app.add_handler(CommandHandler("user", cmd_user))
+    app.add_handler(CommandHandler("broadcast", cmd_broadcast))
     app.add_handler(CommandHandler("errors", cmd_errors))
     app.add_handler(CommandHandler("resetstock", cmd_resetstock))
     app.add_handler(CommandHandler("admin", cmd_adminhelp))
 
     app.add_handler(CallbackQueryHandler(menu_shop, pattern="^menu_shop$"))
     app.add_handler(CallbackQueryHandler(menu_profile, pattern="^menu_profile$"))
+    app.add_handler(CallbackQueryHandler(menu_orders, pattern="^menu_orders$"))
+    app.add_handler(CallbackQueryHandler(handle_get_code, pattern=r"^get_code_\d+$"))
     app.add_handler(CallbackQueryHandler(menu_deposit, pattern="^menu_deposit$"))
     app.add_handler(CallbackQueryHandler(menu_support, pattern="^menu_support$"))
     app.add_handler(CallbackQueryHandler(deposit_bep20, pattern="^deposit_bep20$"))
