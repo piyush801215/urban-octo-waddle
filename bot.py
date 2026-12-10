@@ -282,15 +282,20 @@ def fetch_netflix_mail_sync(target_email: str, max_age_minutes: int = 20) -> tup
     try:
         mail = imaplib.IMAP4_SSL(IMAP_HOST, 993)
         mail.login(IMAP_EMAIL, IMAP_APP_PASSWORD)
-        mail.select("INBOX", readonly=True)
 
-        # Fetch latest 25 emails so forwarded mails (even if From header changes) are caught
-        status, data = mail.search(None, "ALL")
-        if status != "OK" or not data or not data[0]:
+        status, select_data = mail.select("INBOX", readonly=True)
+        if status != "OK" or not select_data or not select_data[0]:
             mail.logout()
             return False, "Empty Inbox", "No recent emails found."
 
-        msg_ids = data[0].split()[-25:]
+        total_msgs = int(select_data[0])
+        if total_msgs <= 0:
+            mail.logout()
+            return False, "Empty Inbox", "No recent emails found."
+
+        start_id = max(1, total_msgs - 24)
+        msg_ids = [str(i).encode() for i in range(start_id, total_msgs + 1)]
+
         for msg_id in reversed(msg_ids):
             status, msg_data = mail.fetch(msg_id, "(RFC822)")
             if status != "OK" or not msg_data or not isinstance(msg_data[0], tuple):
