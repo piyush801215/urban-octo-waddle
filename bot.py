@@ -561,26 +561,34 @@ async def trigger_netflix_reset_sync(target_email: str, country_code: str) -> tu
                 'input[type="text"]'
             ).first
             await email_input.wait_for(state="visible", timeout=20000)
+            await email_input.click(timeout=10000)
             await email_input.fill(target_email)
 
-            submit_candidates = page.locator(
-                'form button:visible, '
-                'form input[type="submit"]:visible, '
-                'form [role="button"]:visible, '
-                'button[type="submit"]:visible, '
-                'input[type="submit"]:visible, '
-                '[data-uia*="submit"]:visible, '
-                '[data-uia*="action"]:visible, '
-                'main button:visible'
-            )
-
             clicked = False
-            if await submit_candidates.count() > 0:
-                try:
-                    await submit_candidates.first.click(timeout=10000)
-                    clicked = True
-                except Exception:
-                    clicked = False
+            submit_locators = [
+                page.locator('form button[type="submit"]:visible').first,
+                page.locator('form input[type="submit"]:visible').first,
+                page.locator('form button:visible').first,
+                page.locator('form a[role="button"]:visible, form [role="button"]:visible').first,
+                page.locator('button[type="submit"]:visible, input[type="submit"]:visible').first,
+                page.locator('[data-uia*="submit"]:visible, [data-uia*="action"]:visible').first,
+                page.locator('main button:visible, main a[role="button"]:visible').first,
+            ]
+
+            for loc in submit_locators:
+                if await loc.count() > 0:
+                    try:
+                        await loc.scroll_into_view_if_needed(timeout=5000)
+                        await loc.click(timeout=10000)
+                        clicked = True
+                        break
+                    except Exception:
+                        try:
+                            await loc.dispatch_event("click")
+                            clicked = True
+                            break
+                        except Exception:
+                            continue
 
             if not clicked:
                 await email_input.press("Enter")
@@ -589,13 +597,11 @@ async def trigger_netflix_reset_sync(target_email: str, country_code: str) -> tu
             body_text = (await page.inner_text("body")).lower()
 
             success_phrases = [
-                # English
                 "an email with instructions",
                 "email sent",
                 "we sent an email",
                 "sent you an email",
                 "check your email",
-                # Portuguese (Brazil / Portugal)
                 "enviamos um email",
                 "enviamos um e-mail",
                 "um email foi enviado",
@@ -603,15 +609,12 @@ async def trigger_netflix_reset_sync(target_email: str, country_code: str) -> tu
                 "instruções para redefinir",
                 "verifique seu email",
                 "verifique seu e-mail",
-                # Spanish
                 "enviamos un correo",
                 "revisa tu correo",
                 "instrucciones para restablecer",
-                # Indonesian / Malay
                 "kami telah mengirim email",
                 "periksa email",
                 "kami telah menghantar e-mel",
-                # French / German / Italian
                 "nous vous avons envoyé un e-mail",
                 "wir haben dir eine e-mail",
                 "abbiamo inviato un'email",
