@@ -534,76 +534,59 @@ async def trigger_netflix_reset_sync(target_email: str, country_code: str) -> tu
                 ),
             )
             page = await context.new_page()
-            await page.goto(url, wait_until="networkidle", timeout=45000)
+            await page.goto(url, wait_until="domcontentloaded", timeout=45000)
 
-            # Ensure Email radio is selected if present
-            email_radio = page.locator('input[type="radio"][value="email"]').first
-            if await email_radio.count() > 0 and not await email_radio.is_checked():
-                await email_radio.check(force=True)
-                await page.wait_for_timeout(500)
-
-            # Fill the email input using real typing so React state updates
             email_input = page.locator(
                 'input[name="forgot_password_input"], '
-                'form input[type="email"], '
-                'form input[type="text"]'
+                'input[type="email"], '
+                'form input[type="text"], '
+                'input[type="text"]'
             ).first
             await email_input.wait_for(state="visible", timeout=20000)
-            await email_input.click()
-            await email_input.fill("")
-            await email_input.type(target_email, delay=30)
-            await page.wait_for_timeout(400)
+            await email_input.fill(target_email)
 
-            # Click the real submit button inside the form
             submit_btn = page.locator(
                 'form button[type="submit"], '
-                'button[data-uia*="forgot_password"], '
-                'button[data-uia*="submit"], '
-                'form button'
+                'form button, '
+                'button[type="submit"]'
             ).last
 
             if await submit_btn.count() > 0:
-                await submit_btn.scroll_into_view_if_needed()
                 await submit_btn.click(timeout=15000)
             else:
                 await email_input.press("Enter")
 
-            # Wait for network/navigation response after submit
-            await page.wait_for_timeout(5000)
-            raw_body = await page.inner_text("body")
-            body_text = raw_body.lower()
+            await page.wait_for_timeout(4500)
+            body_text = (await page.inner_text("body")).lower()
 
-            # Check for Netflix inline error alerts first
+            confirm_phrases = [
+                # English
+                "an email with instructions",
+                "email sent",
+                "we sent an email",
+                "check your email",
+                # Portuguese (BR)
+                "enviamos um email",
+                "enviamos um e-mail",
+                "um email foi enviado",
+                "um e-mail foi enviado",
+                "instruções para redefinir",
+                # Japanese (JP)
+                "送信しました",
+                "お送りします",
+                "メールをご確認ください",
+            ]
+
+            if any(phrase in body_text for phrase in confirm_phrases):
+                return True, f"Done! Reset email sent to <code>{html.escape(target_email)}</code> via <b>{cc.upper() or 'US'}</b> proxy."
+
             alert = page.locator('[data-uia*="alert"], .ui-message-contents, [role="alert"]').first
             if await alert.count() > 0:
                 err_txt = (await alert.inner_text()).strip()
                 if err_txt:
-                    return False, f"Netflix rejected request: {html.escape(err_txt)}"
+                    return False, f"Netflix message: {html.escape(err_txt)}"
 
-            # Strict post-submit confirmation phrases (only appear AFTER email is sent)
-            sent_phrases = [
-                "an email with instructions on how to reset your password has been sent",
-                "we sent an email with instructions",
-                "email sent",
-                "enviamos um email com instruções",
-                "enviamos um e-mail com instruções",
-                "um email foi enviado",
-                "um e-mail foi enviado",
-                "enviamos un correo con instrucciones",
-                "パスワードのリセット手順を記載したメールを送信しました",
-                "メールを送信しました",
-                "kami telah mengirim email berisi petunjuk",
-                "nous vous avons envoyé un e-mail contenant des instructions",
-                "wir haben dir eine e-mail mit anweisungen gesendet",
-            ]
-
-            input_still_visible = await email_input.is_visible()
-
-            if any(phrase in body_text for phrase in sent_phrases) or not input_still_visible:
-                return True, f"Done! Reset email sent to <code>{html.escape(target_email)}</code> via <b>{cc.upper() or 'US'}</b> proxy."
-
-            snippet = " ".join(raw_body.split())[:200]
-            return False, f"Form did not submit (input still on screen). Page: <code>{html.escape(snippet)}</code>"
+            return False, "Submitted form, but could not confirm 'Email Sent' message on page."
         finally:
             await browser.close()
 
