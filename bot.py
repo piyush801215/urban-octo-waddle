@@ -10,6 +10,7 @@ import re
 from decimal import Decimal
 import httpx
 import psycopg
+from playwright.async_api import async_playwright
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
     Application,
@@ -39,6 +40,11 @@ IMAP_HOST = os.environ.get("IMAP_HOST", "imap.gmail.com").strip()
 IMAP_EMAIL = os.environ.get("IMAP_EMAIL", "").strip()
 IMAP_APP_PASSWORD = os.environ.get("IMAP_APP_PASSWORD", "").strip()
 
+# Proxy Settings for Playwright reset flow
+PROXY_SERVER = os.environ.get("PROXY_SERVER", "").strip()
+PROXY_USERNAME = os.environ.get("PROXY_USERNAME", "").strip()
+PROXY_PASSWORD = os.environ.get("PROXY_PASSWORD", "").strip()
+
 TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
 KNOWN_TOKENS = {
     "0x55d398326f99059ff775485246999027b3197955": ("USDT", 18, True),
@@ -55,28 +61,27 @@ KNOWN_TOKENS = {
     WAITING_REPORT_SS,
 ) = range(1, 8)
 
-# Every emoji used by the bot can be mapped to a Telegram Premium custom emoji via /setemojis
 EMOJI_SETTING_KEYS = [
-    "emoji_shop",      # 1  🛍
-    "emoji_profile",   # 2  👤
-    "emoji_deposit",   # 3  💰
-    "emoji_support",   # 4  🆘
-    "emoji_netflix",   # 5  🎬
-    "emoji_channel",   # 6  📣
-    "emoji_wave",      # 7  👋
-    "emoji_wallet",    # 8  💳
-    "emoji_check",     # 9  ✅
-    "emoji_warn",      # 10 ⚠️
-    "emoji_mail",      # 11 📧
-    "emoji_lock",      # 12 🔐
-    "emoji_key",       # 13 🔑
-    "emoji_house",     # 14 🏠
-    "emoji_box",       # 15 📦
-    "emoji_report",    # 16 🚨
-    "emoji_globe",     # 17 🌍
-    "emoji_refresh",   # 18 🔄
-    "emoji_cross",     # 19 ❌
-    "emoji_back",      # 20 ⬅️
+    "emoji_shop",      # 1
+    "emoji_profile",   # 2
+    "emoji_deposit",   # 3
+    "emoji_support",   # 4
+    "emoji_netflix",   # 5
+    "emoji_channel",   # 6
+    "emoji_wave",      # 7
+    "emoji_wallet",    # 8
+    "emoji_check",     # 9
+    "emoji_warn",      # 10
+    "emoji_mail",      # 11
+    "emoji_lock",      # 12
+    "emoji_key",       # 13
+    "emoji_house",     # 14
+    "emoji_box",       # 15
+    "emoji_report",    # 16
+    "emoji_globe",     # 17
+    "emoji_refresh",   # 18
+    "emoji_cross",     # 19
+    "emoji_back",      # 20
 ]
 
 EMOJI_FALLBACKS = {
@@ -241,7 +246,7 @@ def styled_btn(
 
     extra: dict[str, str] = {}
     if style:
-        extra["style"] = style  # "primary" (blue), "success" (green), "danger" (red)
+        extra["style"] = style
     if icon_emoji_id:
         extra["icon_custom_emoji_id"] = icon_emoji_id
 
@@ -328,8 +333,6 @@ def add_single_account(
     except Exception as e:
         return False, f"DB error for <code>{html.escape(email)}</code>: {html.escape(str(e))}"
 
-
-# --- UNIVERSAL IMAP FILTER (SIGN-IN, VERIFICATION, PASSWORD RESET, HOUSEHOLD) ---
 
 def _decode_mime_header(value: str) -> str:
     if not value:
@@ -444,7 +447,6 @@ def fetch_netflix_mail_sync(target_email: str, max_age_minutes: int = 20) -> tup
             plain = re.sub(r"<[^>]+>", " ", body)
             plain = " ".join(plain.split())
 
-            # 1. Household / Temporary Access / Travel Verification Link
             hh_match = re.search(
                 r"https://www\.netflix\.com/(?:account/travel/verify|account/update-primary-location|household)[^\s\"'<>]+",
                 body,
@@ -460,7 +462,6 @@ def fetch_netflix_mail_sync(target_email: str, max_age_minutes: int = 20) -> tup
                     f'<a href="{html.escape(clean_link, quote=True)}">Tap here to approve / get code</a>'
                 )
 
-            # 2. Password Reset Link
             reset_match = re.search(
                 r"https://www\.netflix\.com/(?:password|LoginHelp)[^\s\"'<>]+",
                 body,
@@ -477,7 +478,6 @@ def fetch_netflix_mail_sync(target_email: str, max_age_minutes: int = 20) -> tup
                         f'<a href="{html.escape(clean_link, quote=True)}">Tap here to reset password</a>'
                     )
 
-            # 3. Sign-In Code / Verification Code (4 to 6 digits)
             code_match = re.search(
                 r"(?:code|sign-in|sign in|verify|verification|passcode|one-time)[^0-9]{0,50}\b(\d{4,6})\b",
                 plain,
@@ -503,6 +503,74 @@ def fetch_netflix_mail_sync(target_email: str, max_age_minutes: int = 20) -> tup
         )
     except Exception as e:
         return False, "IMAP Error", f"{em('emoji_warn')} IMAP check failed: {html.escape(str(e))}"
+
+
+async def trigger_netflix_reset_sync(target_email: str, country_code: str) -> tuple[bool, str]:
+    cc = country_code.strip().lower()
+    url = f"https://www.netflix.com/{cc}/loginhelp" if cc and cc != "us" else "https://www.netflix.com/loginhelp"
+
+    launch_kwargs: dict = {"headless": True}
+    if PROXY_SERVER:
+        proxy_user = PROXY_USERNAME
+        if cc and proxy_user and "__cr." not in proxy_user:
+            proxy_user = f"{proxy_user}__cr.{cc}"
+        proxy_cfg: dict = {"server": PROXY_SERVER}
+        if proxy_user:
+            proxy_cfg["username"] = proxy_user
+        if PROXY_PASSWORD:
+            proxy_cfg["password"] = PROXY_PASSWORD
+        launch_kwargs["proxy"] = proxy_cfg
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(**launch_kwargs)
+        try:
+            context = await browser.new_context(
+                locale=f"en-{cc.upper()}" if cc else "en-US",
+                user_agent=(
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/131.0.0.0 Safari/537.36"
+                ),
+            )
+            page = await context.new_page()
+            await page.goto(url, wait_until="domcontentloaded", timeout=45000)
+
+            email_radio = page.locator('input[type="radio"][value="email"], label:has-text("Email")').first
+            if await email_radio.count() > 0:
+                await email_radio.click()
+
+            email_input = page.locator('input[name="forgot_password_input"], input[type="email"], input[type="text"]').first
+            await email_input.wait_for(state="visible", timeout=15000)
+            await email_input.fill(target_email)
+
+            submit_btn = page.locator('button[type="submit"]').first
+            await submit_btn.click()
+
+            await page.wait_for_timeout(4000)
+            body_text = (await page.inner_text("body")).lower()
+
+            if any(
+                phrase in body_text
+                for phrase in [
+                    "an email with instructions",
+                    "email sent",
+                    "we sent an email",
+                    "enviamos um email",
+                    "enviamos um e-mail",
+                    "instruções para redefinir",
+                ]
+            ):
+                return True, f"Done! Reset email sent to <code>{html.escape(target_email)}</code> via <b>{cc.upper() or 'US'}</b> proxy."
+
+            alert = page.locator('[data-uia*="alert"], .ui-message-contents, [role="alert"]').first
+            if await alert.count() > 0:
+                err_txt = (await alert.inner_text()).strip()
+                if err_txt:
+                    return False, f"Netflix message: {html.escape(err_txt)}"
+
+            return False, "Submitted form, but could not confirm 'Email Sent' message on page."
+        finally:
+            await browser.close()
 
 
 async def get_bnb_usd_price(client: httpx.AsyncClient) -> Decimal | None:
@@ -582,8 +650,6 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
             )
     return ConversationHandler.END
 
-
-# --- BUYER REPORT & REPLACEMENT FLOW ---
 
 async def menu_report(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     query = update.callback_query
@@ -759,7 +825,7 @@ async def handle_rep_decision(update: Update, context: ContextTypes.DEFAULT_TYPE
     await query.answer()
 
     parts = query.data.split("_")
-    decision = parts[1]  # "yes" or "no"
+    decision = parts[1]
     req_id = int(parts[2])
 
     with psycopg.connect(DATABASE_URL) as conn:
@@ -843,7 +909,7 @@ async def handle_rep_country_select(update: Update, context: ContextTypes.DEFAUL
 
     parts = query.data.split("_")
     req_id = int(parts[2])
-    country = parts[3]  # "indo" or "malay"
+    country = parts[3]
 
     with psycopg.connect(DATABASE_URL) as conn:
         with conn.cursor() as cur:
@@ -987,8 +1053,6 @@ async def handle_rep_country_select(update: Update, context: ContextTypes.DEFAUL
             except Exception:
                 pass
 
-
-# --- MAIL LOOKUP & CODE FETCH ---
 
 async def menu_mail_lookup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     query = update.callback_query
@@ -1154,8 +1218,6 @@ async def handle_get_code(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         context=context,
     )
 
-
-# --- PROFILE, ORDERS, SHOP, DEPOSIT ---
 
 async def menu_profile(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
@@ -1688,8 +1750,6 @@ async def buy_netflix_country(update: Update, context: ContextTypes.DEFAULT_TYPE
         )
 
 
-# --- ADMIN ADD STOCK FLOW (NEW vs REPLACEMENT + INDO vs MALAY) ---
-
 async def cmd_addaccount_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     if not is_admin(update):
         return ConversationHandler.END
@@ -1824,6 +1884,48 @@ async def cmd_addbulk_receive(update: Update, context: ContextTypes.DEFAULT_TYPE
         parse_mode="HTML",
     )
     return ConversationHandler.END
+
+
+async def cmd_resetpass(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update):
+        return
+    if not context.args:
+        await update.message.reply_text(
+            "Usage: <code>/resetpass email@domain.com:BR</code>",
+            parse_mode="HTML",
+        )
+        return
+
+    raw = context.args[0].strip()
+    if ":" in raw:
+        target_email, country_code = raw.split(":", 1)
+    else:
+        target_email, country_code = raw, "us"
+
+    target_email = target_email.strip().lower()
+    country_code = country_code.strip().upper() or "US"
+
+    if "@" not in target_email:
+        await update.message.reply_text(f"{em('emoji_warn')} Invalid email format.", parse_mode="HTML")
+        return
+
+    status_msg = await update.message.reply_text(
+        f"{em('emoji_refresh')} Opening <code>netflix.com/{country_code.lower()}/loginhelp</code> via <b>{country_code}</b> residential proxy...",
+        parse_mode="HTML",
+    )
+
+    try:
+        ok, msg = await asyncio.wait_for(
+            trigger_netflix_reset_sync(target_email, country_code),
+            timeout=60.0,
+        )
+    except asyncio.TimeoutError:
+        ok, msg = False, "Timed out after 60s (proxy slow or blocked)."
+    except Exception as exc:
+        ok, msg = False, f"Error: {html.escape(str(exc))}"
+
+    icon = em("emoji_check") if ok else em("emoji_warn")
+    await status_msg.edit_text(f"{icon} {msg}", parse_mode="HTML")
 
 
 # --- OTHER ADMIN COMMANDS ---
@@ -2151,6 +2253,7 @@ async def cmd_adminhelp(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         f"{em('emoji_box')} <b>Admin Commands</b>\n\n"
         "• <code>/addaccount</code> — Add 1 account (asks New/Rep + Indo/Malay)\n"
         "• <code>/addbulk</code> — Add multiple accounts (asks New/Rep + Indo/Malay)\n"
+        "• <code>/resetpass email@domain.com:BR</code> — Send password reset via proxy\n"
         "• <code>/stock</code> — View New &amp; Replacement stock by country\n"
         "• <code>/renew &lt;email&gt; [days]</code> — Extend buyer's mail access\n"
         "• <code>/setemojis</code> + up to 20 Premium emojis — Save all custom icons\n"
@@ -2203,6 +2306,7 @@ def main() -> None:
 
     app.add_handler(conv_handler)
     app.add_handler(CommandHandler("renew", cmd_renew))
+    app.add_handler(CommandHandler("resetpass", cmd_resetpass))
     app.add_handler(CommandHandler("setemojis", cmd_setemojis))
     app.add_handler(CommandHandler("setprice", cmd_setprice))
     app.add_handler(CommandHandler("setchannel", cmd_setchannel))
