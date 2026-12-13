@@ -535,20 +535,32 @@ async def trigger_netflix_reset_sync(target_email: str, country_code: str) -> tu
             )
             page = await context.new_page()
             await page.goto(url, wait_until="domcontentloaded", timeout=45000)
+            await page.wait_for_timeout(1500)
+
+            email_radio = page.locator('input[type="radio"][value="email"]').first
+            if await email_radio.count() > 0:
+                try:
+                    await email_radio.check(force=True, timeout=5000)
+                    await page.wait_for_timeout(400)
+                except Exception:
+                    pass
 
             email_input = page.locator(
                 'input[name="forgot_password_input"], '
-                'input[type="email"], '
+                'form input[type="email"], '
                 'form input[type="text"], '
+                'input[type="email"], '
                 'input[type="text"]'
             ).first
             await email_input.wait_for(state="visible", timeout=20000)
-            await email_input.fill(target_email)
+            await email_input.click(timeout=10000)
+            await email_input.fill("")
+            await email_input.type(target_email, delay=25)
 
             submit_btn = page.locator(
-                'form button[type="submit"], '
-                'form button, '
-                'button[type="submit"]'
+                'form button[type="submit"]:visible, '
+                'button[type="submit"]:visible, '
+                'form button:visible'
             ).last
 
             if await submit_btn.count() > 0:
@@ -557,21 +569,25 @@ async def trigger_netflix_reset_sync(target_email: str, country_code: str) -> tu
                 await email_input.press("Enter")
 
             await page.wait_for_timeout(4500)
-            body_text = (await page.inner_text("body")).lower()
+            raw_body = await page.inner_text("body")
+            body_text = raw_body.lower()
+
+            alert = page.locator('[data-uia*="alert"], .ui-message-contents, [role="alert"]').first
+            if await alert.count() > 0:
+                err_txt = (await alert.inner_text()).strip()
+                if err_txt:
+                    return False, f"Netflix message: {html.escape(err_txt)}"
 
             confirm_phrases = [
-                # English
                 "an email with instructions",
                 "email sent",
                 "we sent an email",
                 "check your email",
-                # Portuguese (BR)
                 "enviamos um email",
                 "enviamos um e-mail",
                 "um email foi enviado",
                 "um e-mail foi enviado",
                 "instruções para redefinir",
-                # Japanese (JP)
                 "送信しました",
                 "お送りします",
                 "メールをご確認ください",
@@ -580,13 +596,8 @@ async def trigger_netflix_reset_sync(target_email: str, country_code: str) -> tu
             if any(phrase in body_text for phrase in confirm_phrases):
                 return True, f"Done! Reset email sent to <code>{html.escape(target_email)}</code> via <b>{cc.upper() or 'US'}</b> proxy."
 
-            alert = page.locator('[data-uia*="alert"], .ui-message-contents, [role="alert"]').first
-            if await alert.count() > 0:
-                err_txt = (await alert.inner_text()).strip()
-                if err_txt:
-                    return False, f"Netflix message: {html.escape(err_txt)}"
-
-            return False, "Submitted form, but could not confirm 'Email Sent' message on page."
+            snippet = " ".join(raw_body.split())[:200]
+            return False, f"Could not confirm reset sent. Page: <code>{html.escape(snippet)}</code>"
         finally:
             await browser.close()
 
