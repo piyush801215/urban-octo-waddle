@@ -535,42 +535,41 @@ async def trigger_netflix_reset_sync(target_email: str, country_code: str) -> tu
             )
             page = await context.new_page()
             await page.goto(url, wait_until="domcontentloaded", timeout=45000)
-            await page.wait_for_timeout(1500)
 
-            email_radio = page.locator('input[type="radio"][value="email"]').first
+            email_radio = page.locator('input[type="radio"][value="email"], label:has-text("Email")').first
             if await email_radio.count() > 0:
                 try:
-                    await email_radio.check(force=True, timeout=5000)
-                    await page.wait_for_timeout(400)
+                    await email_radio.click(timeout=5000)
                 except Exception:
                     pass
 
             email_input = page.locator(
-                'input[name="forgot_password_input"], '
-                'form input[type="email"], '
-                'form input[type="text"], '
-                'input[type="email"], '
-                'input[type="text"]'
+                'input[name="forgot_password_input"], input[type="email"], input[autocomplete="email"], input[type="text"]'
             ).first
             await email_input.wait_for(state="visible", timeout=20000)
-            await email_input.click(timeout=10000)
-            await email_input.fill("")
-            await email_input.type(target_email, delay=25)
+            await email_input.fill(target_email)
 
             submit_btn = page.locator(
-                'form button[type="submit"]:visible, '
-                'button[type="submit"]:visible, '
-                'form button:visible'
-            ).last
+                'button[type="submit"], button:has-text("Email Me"), button:has-text("Send Email"), button[data-uia*="submit"]'
+            ).first
+            await submit_btn.wait_for(state="visible", timeout=20000)
+            await submit_btn.click(timeout=20000)
 
-            if await submit_btn.count() > 0:
-                await submit_btn.click(timeout=15000)
-            else:
-                await email_input.press("Enter")
+            await page.wait_for_timeout(4000)
+            body_text = (await page.inner_text("body")).lower()
 
-            await page.wait_for_timeout(4500)
-            raw_body = await page.inner_text("body")
-            body_text = raw_body.lower()
+            if any(
+                phrase in body_text
+                for phrase in [
+                    "an email with instructions",
+                    "email sent",
+                    "we sent an email",
+                    "enviamos um email",
+                    "enviamos um e-mail",
+                    "instruções para redefinir",
+                ]
+            ):
+                return True, f"Done! Reset email sent to <code>{html.escape(target_email)}</code> via <b>{cc.upper() or 'US'}</b> proxy."
 
             alert = page.locator('[data-uia*="alert"], .ui-message-contents, [role="alert"]').first
             if await alert.count() > 0:
@@ -578,26 +577,7 @@ async def trigger_netflix_reset_sync(target_email: str, country_code: str) -> tu
                 if err_txt:
                     return False, f"Netflix message: {html.escape(err_txt)}"
 
-            confirm_phrases = [
-                "an email with instructions",
-                "email sent",
-                "we sent an email",
-                "check your email",
-                "enviamos um email",
-                "enviamos um e-mail",
-                "um email foi enviado",
-                "um e-mail foi enviado",
-                "instruções para redefinir",
-                "送信しました",
-                "お送りします",
-                "メールをご確認ください",
-            ]
-
-            if any(phrase in body_text for phrase in confirm_phrases):
-                return True, f"Done! Reset email sent to <code>{html.escape(target_email)}</code> via <b>{cc.upper() or 'US'}</b> proxy."
-
-            snippet = " ".join(raw_body.split())[:200]
-            return False, f"Could not confirm reset sent. Page: <code>{html.escape(snippet)}</code>"
+            return False, "Submitted form, but could not confirm 'Email Sent' message on page."
         finally:
             await browser.close()
 
