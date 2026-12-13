@@ -507,7 +507,12 @@ def fetch_netflix_mail_sync(target_email: str, max_age_minutes: int = 20) -> tup
 
 async def trigger_netflix_reset_sync(target_email: str, country_code: str) -> tuple[bool, str]:
     cc = country_code.strip().lower()
-    url = f"https://www.netflix.com/{cc}/loginhelp" if cc and cc != "us" else "https://www.netflix.com/loginhelp"
+    if not cc or cc == "us":
+        url = "https://www.netflix.com/loginhelp"
+    elif cc in ("gb", "uk", "ca", "au", "nz", "ie"):
+        url = f"https://www.netflix.com/{cc}/loginhelp"
+    else:
+        url = f"https://www.netflix.com/{cc}-en/loginhelp"
 
     launch_kwargs: dict = {"headless": True}
     if PROXY_SERVER:
@@ -526,7 +531,8 @@ async def trigger_netflix_reset_sync(target_email: str, country_code: str) -> tu
         browser = await p.chromium.launch(**launch_kwargs)
         try:
             context = await browser.new_context(
-                locale=f"en-{cc.upper()}" if cc else "en-US",
+                locale="en-US",
+                extra_http_headers={"Accept-Language": "en-US,en;q=0.9"},
                 user_agent=(
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -550,26 +556,19 @@ async def trigger_netflix_reset_sync(target_email: str, country_code: str) -> tu
             await email_input.fill(target_email)
 
             submit_btn = page.locator(
-                'button[type="submit"], button:has-text("Email Me"), button:has-text("Send Email"), button[data-uia*="submit"]'
+                'button[data-uia="action_forgot_password"], '
+                'button[data-uia*="forgot_password"], '
+                'button:has-text("Email Me"), '
+                'button:has-text("Send Email"), '
+                'button[type="submit"], '
+                'button[data-uia*="submit"], '
+                '.forgot-password-action-button'
             ).first
             await submit_btn.wait_for(state="visible", timeout=20000)
             await submit_btn.click(timeout=20000)
 
-            await page.wait_for_timeout(4000)
+            await page.wait_for_timeout(4500)
             body_text = (await page.inner_text("body")).lower()
-
-            if any(
-                phrase in body_text
-                for phrase in [
-                    "an email with instructions",
-                    "email sent",
-                    "we sent an email",
-                    "enviamos um email",
-                    "enviamos um e-mail",
-                    "instruções para redefinir",
-                ]
-            ):
-                return True, f"Done! Reset email sent to <code>{html.escape(target_email)}</code> via <b>{cc.upper() or 'US'}</b> proxy."
 
             alert = page.locator('[data-uia*="alert"], .ui-message-contents, [role="alert"]').first
             if await alert.count() > 0:
@@ -577,7 +576,21 @@ async def trigger_netflix_reset_sync(target_email: str, country_code: str) -> tu
                 if err_txt:
                     return False, f"Netflix message: {html.escape(err_txt)}"
 
-            return False, "Submitted form, but could not confirm 'Email Sent' message on page."
+            input_still_visible = await email_input.is_visible()
+            if not input_still_visible or any(
+                phrase in body_text
+                for phrase in [
+                    "email sent",
+                    "we sent an email",
+                    "an email with instructions on how to reset your password has been sent",
+                    "e-mail enviado",
+                    "enviamos um email",
+                    "enviamos um e-mail",
+                ]
+            ):
+                return True, f"Done! Reset email sent to <code>{html.escape(target_email)}</code> via <b>{cc.upper() or 'US'}</b> proxy."
+
+            return False, "Clicked submit, but Netflix did not confirm 'Email Sent' (rate limit or captcha)."
         finally:
             await browser.close()
 
