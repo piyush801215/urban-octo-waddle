@@ -512,8 +512,9 @@ async def trigger_netflix_reset_sync(target_email: str, country_code: str) -> tu
     launch_kwargs: dict = {"headless": True}
     if PROXY_SERVER:
         proxy_user = PROXY_USERNAME
-        if cc and proxy_user and "__cr." not in proxy_user:
-            proxy_user = f"{proxy_user}__cr.{cc}"
+        proxy_cc = "gb" if cc == "uk" else cc
+        if proxy_cc and proxy_user and "__cr." not in proxy_user:
+            proxy_user = f"{proxy_user}__cr.{proxy_cc}"
         proxy_cfg: dict = {"server": PROXY_SERVER}
         if proxy_user:
             proxy_cfg["username"] = proxy_user
@@ -537,14 +538,22 @@ async def trigger_netflix_reset_sync(target_email: str, country_code: str) -> tu
 
             email_radio = page.locator('input[type="radio"][value="email"], label:has-text("Email")').first
             if await email_radio.count() > 0:
-                await email_radio.click()
+                try:
+                    await email_radio.click(timeout=5000)
+                except Exception:
+                    pass
 
-            email_input = page.locator('input[name="forgot_password_input"], input[type="email"], input[type="text"]').first
-            await email_input.wait_for(state="visible", timeout=15000)
+            email_input = page.locator(
+                'input[name="forgot_password_input"], input[type="email"], input[autocomplete="email"], input[type="text"]'
+            ).first
+            await email_input.wait_for(state="visible", timeout=20000)
             await email_input.fill(target_email)
 
-            submit_btn = page.locator('button[type="submit"]').first
-            await submit_btn.click()
+            submit_btn = page.locator(
+                'button[type="submit"], button:has-text("Email Me"), button:has-text("Send Email"), button[data-uia*="submit"]'
+            ).first
+            await submit_btn.wait_for(state="visible", timeout=20000)
+            await submit_btn.click(timeout=20000)
 
             await page.wait_for_timeout(4000)
             body_text = (await page.inner_text("body")).lower()
