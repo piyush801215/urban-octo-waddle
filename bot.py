@@ -537,6 +537,19 @@ async def trigger_netflix_reset_sync(target_email: str, country_code: str) -> tu
             await page.goto(url, wait_until="domcontentloaded", timeout=45000)
             await page.wait_for_timeout(1500)
 
+            email_option = page.locator(
+                'input[type="radio"][value="email"], '
+                'input[type="radio"][value*="email" i], '
+                'label:has-text("Email"), '
+                'label:has-text("E-mail")'
+            ).first
+            if await email_option.count() > 0:
+                try:
+                    await email_option.click(timeout=3000)
+                    await page.wait_for_timeout(500)
+                except Exception:
+                    pass
+
             email_input = page.locator(
                 'form input[type="email"], '
                 'form input[name*="email" i], '
@@ -550,15 +563,27 @@ async def trigger_netflix_reset_sync(target_email: str, country_code: str) -> tu
             await email_input.wait_for(state="visible", timeout=20000)
             await email_input.fill(target_email)
 
-            submit_btn = page.locator(
-                'form button[type="submit"], '
-                'form button:not([type="button"]), '
-                'form button, '
-                '[data-uia*="submit"], '
-                'button[type="submit"]'
-            ).first
-            await submit_btn.wait_for(state="visible", timeout=20000)
-            await submit_btn.click(timeout=20000)
+            submit_candidates = page.locator(
+                'form button:visible, '
+                'form input[type="submit"]:visible, '
+                'form [role="button"]:visible, '
+                'button[type="submit"]:visible, '
+                'input[type="submit"]:visible, '
+                '[data-uia*="submit"]:visible, '
+                '[data-uia*="action"]:visible, '
+                'main button:visible'
+            )
+
+            clicked = False
+            if await submit_candidates.count() > 0:
+                try:
+                    await submit_candidates.first.click(timeout=10000)
+                    clicked = True
+                except Exception:
+                    clicked = False
+
+            if not clicked:
+                await email_input.press("Enter")
 
             await page.wait_for_timeout(4500)
             body_text = (await page.inner_text("body")).lower()
@@ -601,7 +626,8 @@ async def trigger_netflix_reset_sync(target_email: str, country_code: str) -> tu
                 if err_txt:
                     return False, f"Netflix message: {html.escape(err_txt)}"
 
-            return False, "Submitted form, but could not confirm sent message on page."
+            snippet = " ".join((await page.inner_text("body")).split())[:220]
+            return False, f"Submitted form, but could not confirm sent message. Page text: <code>{html.escape(snippet)}</code>"
         finally:
             await browser.close()
 
