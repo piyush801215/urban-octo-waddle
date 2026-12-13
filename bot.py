@@ -535,40 +535,64 @@ async def trigger_netflix_reset_sync(target_email: str, country_code: str) -> tu
             )
             page = await context.new_page()
             await page.goto(url, wait_until="domcontentloaded", timeout=45000)
-
-            email_radio = page.locator('input[type="radio"][value="email"], label:has-text("Email")').first
-            if await email_radio.count() > 0:
-                try:
-                    await email_radio.click(timeout=5000)
-                except Exception:
-                    pass
+            await page.wait_for_timeout(1500)
 
             email_input = page.locator(
-                'input[name="forgot_password_input"], input[type="email"], input[autocomplete="email"], input[type="text"]'
+                'form input[type="email"], '
+                'form input[name*="email" i], '
+                'form input[name*="forgot" i], '
+                'form input[autocomplete="email"], '
+                'input[name="forgot_password_input"], '
+                'input[type="email"], '
+                'form input[type="text"], '
+                'input[type="text"]'
             ).first
             await email_input.wait_for(state="visible", timeout=20000)
             await email_input.fill(target_email)
 
             submit_btn = page.locator(
-                'button[type="submit"], button:has-text("Email Me"), button:has-text("Send Email"), button[data-uia*="submit"]'
+                'form button[type="submit"], '
+                'form button:not([type="button"]), '
+                'form button, '
+                '[data-uia*="submit"], '
+                'button[type="submit"]'
             ).first
             await submit_btn.wait_for(state="visible", timeout=20000)
             await submit_btn.click(timeout=20000)
 
-            await page.wait_for_timeout(4000)
+            await page.wait_for_timeout(4500)
             body_text = (await page.inner_text("body")).lower()
 
-            if any(
-                phrase in body_text
-                for phrase in [
-                    "an email with instructions",
-                    "email sent",
-                    "we sent an email",
-                    "enviamos um email",
-                    "enviamos um e-mail",
-                    "instruções para redefinir",
-                ]
-            ):
+            success_phrases = [
+                # English
+                "an email with instructions",
+                "email sent",
+                "we sent an email",
+                "sent you an email",
+                "check your email",
+                # Portuguese (Brazil / Portugal)
+                "enviamos um email",
+                "enviamos um e-mail",
+                "um email foi enviado",
+                "um e-mail foi enviado",
+                "instruções para redefinir",
+                "verifique seu email",
+                "verifique seu e-mail",
+                # Spanish
+                "enviamos un correo",
+                "revisa tu correo",
+                "instrucciones para restablecer",
+                # Indonesian / Malay
+                "kami telah mengirim email",
+                "periksa email",
+                "kami telah menghantar e-mel",
+                # French / German / Italian
+                "nous vous avons envoyé un e-mail",
+                "wir haben dir eine e-mail",
+                "abbiamo inviato un'email",
+            ]
+
+            if any(phrase in body_text for phrase in success_phrases):
                 return True, f"Done! Reset email sent to <code>{html.escape(target_email)}</code> via <b>{cc.upper() or 'US'}</b> proxy."
 
             alert = page.locator('[data-uia*="alert"], .ui-message-contents, [role="alert"]').first
@@ -577,7 +601,7 @@ async def trigger_netflix_reset_sync(target_email: str, country_code: str) -> tu
                 if err_txt:
                     return False, f"Netflix message: {html.escape(err_txt)}"
 
-            return False, "Submitted form, but could not confirm 'Email Sent' message on page."
+            return False, "Submitted form, but could not confirm sent message on page."
         finally:
             await browser.close()
 
