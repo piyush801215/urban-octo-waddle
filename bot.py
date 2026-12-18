@@ -384,7 +384,7 @@ def _decode_mime_header(value: str) -> str:
     return "".join(decoded)
 
 
-def _extract_email_body(msg) -> str:
+def _extract_email_parts(msg) -> tuple[str, str]:
     text_parts = []
     html_parts = []
     if msg.is_multipart():
@@ -411,7 +411,52 @@ def _extract_email_body(msg) -> str:
                 html_parts.append(decoded)
             else:
                 text_parts.append(decoded)
-    return "\n".join(text_parts) + "\n" + "\n".join(html_parts)
+    return "\n".join(text_parts), "\n".join(html_parts)
+
+
+def _html_to_clean_text(raw_html: str) -> str:
+    if not raw_html:
+        return ""
+    # Remove <style>, <script>, and <head> blocks so CSS colors like #707070 never leak into text
+    cleaned = re.sub(r"<(style|script|head)\b[^>]*>.*?</\1>", " ", raw_html, flags=re.IGNORECASE | re.DOTALL)
+    cleaned = re.sub(r"<!--.*?-->", " ", cleaned, flags=re.DOTALL)
+    cleaned = re.sub(r"<[^>]+>", " ", cleaned)
+    cleaned = html.unescape(cleaned)
+    return " ".join(cleaned.split())
+
+
+def _extract_otp_code(plain_text: str, is_disney: bool) -> str | None:
+    # Remove URLs and hex color strings so they never produce false digits
+    text = re.sub(r"https?://\S+", " ", plain_text)
+    text = re.sub(r"#[0-9a-fA-F]{3,8}\b", " ", text)
+    # Remove common copyright/year patterns like "© 2026" or "2026 Disney"
+    text = re.sub(r"(?:©|copyright)\s*20\d{2}", " ", text, flags=re.IGNORECASE)
+
+    def _is_valid_code(c: str) -> bool:
+        if len(c) == 4 and 2020 <= int(c) <= 2035:
+            return False
+        return True
+
+    if is_disney:
+        # Disney+ one-time passcodes are 6 digits
+        patterns = [
+            r"(?:passcode|one-time|verification|security|enter this|use this|code)[^0-9]{0,80}\b(\d{6})\b",
+            r"\b(\d{6})\b",
+        ]
+    else:
+        # Netflix sign-in / verification codes are typically 4 digits (sometimes 6)
+        patterns = [
+            r"(?:code|sign-in|sign in|verify|verification|passcode|one-time)[^0-9]{0,80}\b(\d{4,6})\b",
+            r"\b(\d{4})\b",
+            r"\b(\d{6})\b",
+        ]
+
+    for pat in patterns:
+        for m in re.finditer(pat, text, re.IGNORECASE):
+            candidate = m.group(1)
+            if _is_valid_code(candidate):
+                return candidate
+    return None
 
 
 def fetch_netflix_mail_sync(target_email: str, max_age_minutes: int = 20) -> tuple[bool, str, str]:
@@ -473,28 +518,33 @@ def fetch_netflix_mail_sync(target_email: str, max_age_minutes: int = 20) -> tup
                 )
             ).lower()
 
-            body = _extract_email_body(msg)
-            body_lower = body.lower()
+            raw_text, raw_html = _extract_email_parts(msg)
+            combined_raw = raw_text + "\n" + raw_html
+            combined_lower = combined_raw.lower()
 
-            is_netflix = ("netflix" in from_hdr) or ("netflix" in subject_lower) or ("netflix.com" in body_lower)
+            is_netflix = ("netflix" in from_hdr) or ("netflix" in subject_lower) or ("netflix.com" in combined_lower)
             is_disney = (
                 ("disney" in from_hdr)
                 or ("disneyplus" in from_hdr)
                 or ("disney" in subject_lower)
-                or ("disneyplus.com" in body_lower)
+                or ("disneyplus.com" in combined_lower)
             )
             if not (is_netflix or is_disney):
                 continue
-            if target_lower not in recipients and target_lower not in body_lower:
+            if target_lower not in recipients and target_lower not in combined_lower:
                 continue
 
-            brand = "Disney+" if is_disney and not is_netflix else "Netflix"
-            plain = re.sub(r"<[^>]+>", " ", body)
-            plain = " ".join(plain.split())
+            disney_only = is_disney and not is_netflix
+            brand = "Disney+" if disney_only else "Netflix"
+
+            # Prefer plain text if present, otherwise clean HTML with <style>/<script> stripped
+            clean_plain = " ".join(raw_text.split()) if raw_text.strip() else _html_to_clean_text(raw_html)
+            if not clean_plain:
+                clean_plain = _html_to_clean_text(combined_raw)
 
             hh_match = re.search(
                 r"https://www\.netflix\.com/(?:account/travel/verify|account/update-primary-location|household)[^\s\"'<>]+",
-                body,
+                combined_raw,
                 re.IGNORECASE,
             )
             if hh_match:
@@ -509,7 +559,7 @@ def fetch_netflix_mail_sync(target_email: str, max_age_minutes: int = 20) -> tup
 
             reset_match = re.search(
                 r"https://(?:www\.)?(?:netflix|disneyplus)\.com/(?:password|LoginHelp|identity/reset-password)[^\s\"'<>]+",
-                body,
+                combined_raw,
                 re.IGNORECASE,
             )
             if reset_match or "reset" in subject_lower or "password" in subject_lower:
@@ -523,15 +573,11 @@ def fetch_netflix_mail_sync(target_email: str, max_age_minutes: int = 20) -> tup
                         f'<a href="{html.escape(clean_link, quote=True)}">Tap here to reset password</a>'
                     )
 
-            code_match = re.search(
-                r"(?:code|sign-in|sign in|verify|verification|passcode|one-time)[^0-9]{0,50}\b(\d{4,6})\b",
-                plain,
-                re.IGNORECASE,
-            )
-            if not code_match:
-                code_match = re.search(r"\b(\d{4,6})\b", plain)
-            if code_match:
-                code = code_match.group(1)
+            code = _extract_otp_code(clean_plain, is_disney=disney_only)
+            if not code and raw_html:
+                code = _extract_otp_code(_html_to_clean_text(raw_html), is_disney=disney_only)
+
+            if code:
                 mail.logout()
                 return True, f"{brand} Sign-In / Verification Code", (
                     f"{em('emoji_lock')} <b>{brand} Sign-In / Verification Code</b>\n"
