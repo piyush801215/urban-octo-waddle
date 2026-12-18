@@ -55,11 +55,12 @@ KNOWN_TOKENS = {
     WAITING_DEPOSIT_TX,
     WAITING_BULK_ACCOUNTS,
     WAITING_MAIL_LOOKUP,
+    WAITING_ADD_SERVICE,
     WAITING_ADD_STOCK_TYPE,
     WAITING_ADD_COUNTRY,
     WAITING_SINGLE_ACCOUNT,
     WAITING_REPORT_SS,
-) = range(1, 8)
+) = range(1, 9)
 
 EMOJI_SETTING_KEYS = [
     "emoji_shop",      # 1
@@ -134,6 +135,12 @@ def init_db() -> None:
             )
             cur.execute(
                 """
+                ALTER TABLE netflix_accounts
+                ADD COLUMN IF NOT EXISTS service TEXT NOT NULL DEFAULT 'netflix'
+                """
+            )
+            cur.execute(
+                """
                 UPDATE netflix_accounts
                 SET access_expires_at = COALESCE(sold_at, NOW()) + INTERVAL '30 days'
                 WHERE status = 'sold' AND access_expires_at IS NULL
@@ -162,6 +169,13 @@ def init_db() -> None:
                 ON CONFLICT (key) DO NOTHING
                 """,
                 (DEFAULT_CHANNEL_URL,),
+            )
+            cur.execute(
+                """
+                INSERT INTO bot_settings (key, value)
+                VALUES ('disney_price_usd', '4.00')
+                ON CONFLICT (key) DO NOTHING
+                """
             )
         conn.commit()
 
@@ -261,7 +275,13 @@ def styled_btn(
 
 
 def country_label(code: str) -> str:
+    if code == "global":
+        return "🌐 Global"
     return "🇮🇩 Indonesia" if code == "indo" else "🇲🇾 Malaysia"
+
+
+def service_label(service: str) -> str:
+    return "Disney+" if service == "disney" else "Netflix"
 
 
 def get_account_price_usd() -> Decimal:
@@ -270,6 +290,14 @@ def get_account_price_usd() -> Decimal:
 
 def set_account_price_usd(price: Decimal) -> None:
     set_setting("account_price_usd", str(price))
+
+
+def get_disney_price_usd() -> Decimal:
+    return Decimal(get_setting("disney_price_usd", "4.00"))
+
+
+def set_disney_price_usd(price: Decimal) -> None:
+    set_setting("disney_price_usd", str(price))
 
 
 def get_channel_url() -> str:
@@ -307,29 +335,38 @@ def get_balance(telegram_id: int) -> Decimal:
 
 
 def add_single_account(
-    email: str, password: str, stock_type: str = "new", country: str = "indo"
+    email: str,
+    password: str = "",
+    stock_type: str = "new",
+    country: str = "indo",
+    service: str = "netflix",
 ) -> tuple[bool, str]:
     email = email.strip().lower()
-    password = password.strip()
-    if "@" not in email or not password:
+    password = (password or "").strip()
+    if "@" not in email:
+        return False, f"Invalid email: <code>{html.escape(email)}</code>"
+    if service == "netflix" and not password:
         return False, f"Invalid format: <code>{html.escape(email)}:{html.escape(password)}</code>"
     try:
         with psycopg.connect(DATABASE_URL) as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    INSERT INTO netflix_accounts (email, password, status, stock_type, country)
-                    VALUES (%s, %s, 'available', %s, %s)
+                    INSERT INTO netflix_accounts (email, password, status, stock_type, country, service)
+                    VALUES (%s, %s, 'available', %s, %s, %s)
                     ON CONFLICT (email) DO NOTHING
                     RETURNING id
                     """,
-                    (email, password, stock_type, country),
+                    (email, password, stock_type, country, service),
                 )
                 inserted = cur.fetchone()
             conn.commit()
         if not inserted:
             return False, f"Already in DB: <code>{html.escape(email)}</code>"
-        return True, f"Added <code>{html.escape(email)}</code> [{stock_type.upper()} / {country_label(country)}]"
+        return True, (
+            f"Added [{service_label(service).upper()} / {stock_type.upper()} / "
+            f"{country_label(country)}] <code>{html.escape(email)}</code>"
+        )
     except Exception as e:
         return False, f"DB error for <code>{html.escape(email)}</code>: {html.escape(str(e))}"
 
@@ -439,11 +476,19 @@ def fetch_netflix_mail_sync(target_email: str, max_age_minutes: int = 20) -> tup
             body = _extract_email_body(msg)
             body_lower = body.lower()
 
-            if "netflix" not in from_hdr and "netflix" not in subject_lower and "netflix.com" not in body_lower:
+            is_netflix = ("netflix" in from_hdr) or ("netflix" in subject_lower) or ("netflix.com" in body_lower)
+            is_disney = (
+                ("disney" in from_hdr)
+                or ("disneyplus" in from_hdr)
+                or ("disney" in subject_lower)
+                or ("disneyplus.com" in body_lower)
+            )
+            if not (is_netflix or is_disney):
                 continue
             if target_lower not in recipients and target_lower not in body_lower:
                 continue
 
+            brand = "Disney+" if is_disney and not is_netflix else "Netflix"
             plain = re.sub(r"<[^>]+>", " ", body)
             plain = " ".join(plain.split())
 
@@ -463,7 +508,7 @@ def fetch_netflix_mail_sync(target_email: str, max_age_minutes: int = 20) -> tup
                 )
 
             reset_match = re.search(
-                r"https://www\.netflix\.com/(?:password|LoginHelp)[^\s\"'<>]+",
+                r"https://(?:www\.)?(?:netflix|disneyplus)\.com/(?:password|LoginHelp|identity/reset-password)[^\s\"'<>]+",
                 body,
                 re.IGNORECASE,
             )
@@ -471,8 +516,8 @@ def fetch_netflix_mail_sync(target_email: str, max_age_minutes: int = 20) -> tup
                 if reset_match:
                     clean_link = html.unescape(reset_match.group(0))
                     mail.logout()
-                    return True, "Password Reset Link", (
-                        f"{em('emoji_key')} <b>Netflix Password Reset Link</b>\n"
+                    return True, f"{brand} Password Reset Link", (
+                        f"{em('emoji_key')} <b>{brand} Password Reset Link</b>\n"
                         f"{em('emoji_mail')} Account: <code>{html.escape(target_email)}</code>\n"
                         f"<i>Subject: {html.escape(subject)}</i>\n\n"
                         f'<a href="{html.escape(clean_link, quote=True)}">Tap here to reset password</a>'
@@ -484,12 +529,12 @@ def fetch_netflix_mail_sync(target_email: str, max_age_minutes: int = 20) -> tup
                 re.IGNORECASE,
             )
             if not code_match:
-                code_match = re.search(r"\b(\d{4})\b", plain)
+                code_match = re.search(r"\b(\d{4,6})\b", plain)
             if code_match:
                 code = code_match.group(1)
                 mail.logout()
-                return True, "Sign-In / Verification Code", (
-                    f"{em('emoji_lock')} <b>Netflix Sign-In / Verification Code</b>\n"
+                return True, f"{brand} Sign-In / Verification Code", (
+                    f"{em('emoji_lock')} <b>{brand} Sign-In / Verification Code</b>\n"
                     f"{em('emoji_mail')} Account: <code>{html.escape(target_email)}</code>\n"
                     f"<i>Subject: {html.escape(subject)}</i>\n\n"
                     f"Code: <code>{code}</code>"
@@ -497,9 +542,9 @@ def fetch_netflix_mail_sync(target_email: str, max_age_minutes: int = 20) -> tup
 
         mail.logout()
         return False, "Not Found", (
-            f"{em('emoji_warn')} No recent Netflix code or link found for <code>{html.escape(target_email)}</code> "
+            f"{em('emoji_warn')} No recent Netflix or Disney+ code/link found for <code>{html.escape(target_email)}</code> "
             f"in the last {max_age_minutes} minutes.\n\n"
-            "Request the code/link on Netflix, wait 10–15 seconds, and try again."
+            "Request the code/link on the app, wait 10–15 seconds, and try again."
         )
     except Exception as e:
         return False, "IMAP Error", f"{em('emoji_warn')} IMAP check failed: {html.escape(str(e))}"
@@ -635,7 +680,7 @@ def build_home_text(user, balance: Decimal) -> str:
         f"{em('emoji_wave')} <b>Hey {name}</b>\n"
         "<i>Premium products. Fast delivery. Best prices.</i>\n\n"
         "<blockquote>"
-        f"{em('emoji_shop')} <b>Shop:</b> browse and buy (Indo / Malay)\n"
+        f"{em('emoji_shop')} <b>Shop:</b> Netflix (Indo / Malay) &amp; Disney+\n"
         f"{em('emoji_mail')} <b>Get Mail Code / HH:</b> sign-in, reset &amp; household codes\n"
         f"{em('emoji_report')} <b>Report Account:</b> request replacement if wiped/hold\n"
         f"{em('emoji_deposit')} <b>Deposit:</b> add funds\n"
@@ -682,7 +727,7 @@ async def menu_report(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT id, email, country
+                SELECT id, email, country, service
                 FROM netflix_accounts
                 WHERE sold_to_telegram_id = %s AND status = 'sold'
                 ORDER BY sold_at DESC NULLS LAST, id DESC
@@ -704,13 +749,13 @@ async def menu_report(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int
     buttons = [
         [
             styled_btn(
-                f"{email[:26]} ({country.upper()})",
+                f"{email[:22]} ({service_label(svc)}/{country.upper()})",
                 callback_data=f"report_pick_{acc_id}",
                 style="danger",
                 emoji_key="emoji_report",
             )
         ]
-        for acc_id, email, country in rows
+        for acc_id, email, country, svc in rows
     ]
     buttons.append([styled_btn("Back to Menu", callback_data="back_home", emoji_key="emoji_back")])
 
@@ -964,7 +1009,7 @@ async def handle_rep_country_select(update: Update, context: ContextTypes.DEFAUL
                     """
                     SELECT id, email, password
                     FROM netflix_accounts
-                    WHERE status = 'available' AND stock_type = 'replacement' AND country = %s
+                    WHERE status = 'available' AND service = 'netflix' AND stock_type = 'replacement' AND country = %s
                     ORDER BY id ASC
                     FOR UPDATE SKIP LOCKED
                     LIMIT 1
@@ -1083,7 +1128,7 @@ async def menu_mail_lookup(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     text = (
         f"{em('emoji_mail')} <b>Email Access — Get Code / Link</b>\n\n"
         "Type and send the <b>account email</b> you purchased (e.g. <code>rex867@gmail.com</code>).\n\n"
-        "Supported automatically:\n"
+        "Supported automatically (Netflix &amp; Disney+):\n"
         f"• {em('emoji_lock')} Sign-In Code\n"
         f"• {em('emoji_check')} Verification Code\n"
         f"• {em('emoji_house')} Household / Temporary Access Link\n"
@@ -1276,7 +1321,7 @@ async def menu_orders(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT id, email, password, country, stock_type, access_expires_at
+                SELECT id, email, password, country, stock_type, access_expires_at, service
                 FROM netflix_accounts
                 WHERE sold_to_telegram_id = %s AND status = 'sold'
                 ORDER BY sold_at DESC NULLS LAST, id DESC
@@ -1300,8 +1345,8 @@ async def menu_orders(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     now = datetime.now(timezone.utc)
     lines = [f"{em('emoji_box')} <b>Your Recent Accounts</b>\n"]
     buttons = []
-    for acc_id, acc_email, raw_pwd, country, stype, exp_at in rows:
-        clean_pwd = raw_pwd.split("|", 1)[0].strip()
+    for acc_id, acc_email, raw_pwd, country, stype, exp_at, svc in rows:
+        clean_pwd = (raw_pwd or "").split("|", 1)[0].strip()
         exp_str = "Active"
         if exp_at:
             exp_dt = exp_at if exp_at.tzinfo else exp_at.replace(tzinfo=timezone.utc)
@@ -1311,11 +1356,16 @@ async def menu_orders(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 days_left = max(0, (exp_dt - now).days)
                 exp_str = f"{days_left}d left ({exp_dt.strftime('%Y-%m-%d')})"
 
-        tag = "REP" if stype == "replacement" else "ORDER"
+        tag = "REP" if stype == "replacement" else service_label(svc).upper()
+        pwd_line = (
+            f"  {em('emoji_key')} <code>{html.escape(clean_pwd)}</code>\n"
+            if clean_pwd
+            else f"  {em('emoji_key')} <i>Login / reset via email OTP</i>\n"
+        )
         lines.append(
             f"• <b>[{tag} · {country_label(country)}]</b>\n"
             f"  {em('emoji_mail')} <code>{html.escape(acc_email)}</code>\n"
-            f"  {em('emoji_key')} <code>{html.escape(clean_pwd)}</code>\n"
+            f"{pwd_line}"
             f"  {em('emoji_lock')} Mail Access: <b>{exp_str}</b>\n"
         )
         buttons.append([
@@ -1350,40 +1400,51 @@ async def menu_support(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 async def menu_shop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     await query.answer()
-    price = get_account_price_usd()
+    nf_price = get_account_price_usd()
+    dp_price = get_disney_price_usd()
     balance = get_balance(query.from_user.id)
 
     with psycopg.connect(DATABASE_URL) as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT country, COUNT(*)
+                SELECT service, country, COUNT(*)
                 FROM netflix_accounts
                 WHERE status = 'available' AND stock_type = 'new'
-                GROUP BY country
+                GROUP BY service, country
                 """
             )
-            counts = dict(cur.fetchall())
+            counts = {(r[0], r[1]): r[2] for r in cur.fetchall()}
 
-    indo_stock = counts.get("indo", 0)
-    malay_stock = counts.get("malay", 0)
+    indo_stock = counts.get(("netflix", "indo"), 0)
+    malay_stock = counts.get(("netflix", "malay"), 0)
+    disney_stock = sum(v for (svc, _), v in counts.items() if svc == "disney")
 
     text = (
         f"{em('emoji_shop')} <b>Shop — Available Products</b>\n\n"
         f"{em('emoji_netflix')} <b>Netflix Monthly</b>\n"
         "<blockquote>"
-        f"• <b>Price:</b> <code>${price:.2f} USD</code>\n"
+        f"• <b>Price:</b> <code>${nf_price:.2f} USD</code>\n"
         f"• <b>🇮🇩 Indonesia Stock:</b> <code>{indo_stock}</code>\n"
         f"• <b>🇲🇾 Malaysia Stock:</b> <code>{malay_stock}</code>\n"
-        "• <b>Includes:</b> 30-day Mail Access (Sign-In, HH, Reset)\n"
-        f"• <b>Your Wallet:</b> <code>${balance:.2f} USD</code>"
+        "• <b>Includes:</b> 30-day Mail Access (Sign-In, HH, Reset)"
         "</blockquote>\n\n"
-        "Choose your country below to buy:"
+        "✨ <b>Disney+ (Email + OTP / Reset)</b>\n"
+        "<blockquote>"
+        f"• <b>Price:</b> <code>${dp_price:.2f} USD</code>\n"
+        f"• <b>Stock:</b> <code>{disney_stock}</code>\n"
+        "• <b>Includes:</b> 30-day Mail Access (login &amp; reset code via bot)"
+        "</blockquote>\n\n"
+        f"• <b>Your Wallet:</b> <code>${balance:.2f} USD</code>\n\n"
+        "Choose a product below to buy:"
     )
     keyboard = InlineKeyboardMarkup([
         [
-            styled_btn(f"🇮🇩 Buy Indo (${price:.2f})", callback_data="buy_netflix_indo", style="primary", emoji_key="emoji_netflix"),
-            styled_btn(f"🇲🇾 Buy Malay (${price:.2f})", callback_data="buy_netflix_malay", style="primary", emoji_key="emoji_netflix"),
+            styled_btn(f"🇮🇩 Buy Indo (${nf_price:.2f})", callback_data="buy_netflix_indo", style="primary", emoji_key="emoji_netflix"),
+            styled_btn(f"🇲🇾 Buy Malay (${nf_price:.2f})", callback_data="buy_netflix_malay", style="primary", emoji_key="emoji_netflix"),
+        ],
+        [
+            styled_btn(f"✨ Buy Disney+ (${dp_price:.2f})", callback_data="buy_disney", style="primary"),
         ],
         [styled_btn("Deposit via BEP20", callback_data="deposit_bep20", style="success", emoji_key="emoji_deposit")],
         [styled_btn("Back to Menu", callback_data="back_home", emoji_key="emoji_back")],
@@ -1609,6 +1670,126 @@ async def receive_deposit_tx(update: Update, context: ContextTypes.DEFAULT_TYPE)
     return ConversationHandler.END
 
 
+async def buy_disney(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+    user = query.from_user
+    ensure_user(user)
+    price = get_disney_price_usd()
+
+    with psycopg.connect(DATABASE_URL) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE users
+                SET balance_usd = balance_usd - %s
+                WHERE telegram_id = %s AND balance_usd >= %s
+                RETURNING balance_usd
+                """,
+                (price, user.id, price),
+            )
+            updated = cur.fetchone()
+        conn.commit()
+
+    if not updated:
+        bal = get_balance(user.id)
+        await query.edit_message_text(
+            f"{em('emoji_cross')} <b>Insufficient Wallet Balance</b>\n\n"
+            f"Price: <b>${price:.2f} USD</b>\n"
+            f"Your Balance: <b>${bal:.2f} USD</b>",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([
+                [styled_btn("Deposit via BEP20", callback_data="deposit_bep20", style="success", emoji_key="emoji_deposit")],
+                [styled_btn("Back to Menu", callback_data="back_home", emoji_key="emoji_back")],
+            ]),
+        )
+        return
+
+    assigned_account = None
+    with psycopg.connect(DATABASE_URL) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, email
+                FROM netflix_accounts
+                WHERE status = 'available' AND service = 'disney' AND stock_type = 'new'
+                ORDER BY id ASC
+                FOR UPDATE SKIP LOCKED
+                LIMIT 1
+                """
+            )
+            row = cur.fetchone()
+            if row:
+                acc_id, email = row
+                cur.execute(
+                    """
+                    UPDATE netflix_accounts
+                    SET status = 'sold',
+                        sold_to_telegram_id = %s,
+                        sold_at = NOW(),
+                        access_expires_at = NOW() + INTERVAL '30 days',
+                        last_checked_at = NOW(),
+                        last_error = NULL
+                    WHERE id = %s
+                    """,
+                    (user.id, acc_id),
+                )
+                cur.execute(
+                    """
+                    INSERT INTO orders (telegram_id, product_name, payment_method, amount_usd, account_id, status)
+                    VALUES (%s, 'Disney+ Monthly', 'wallet', %s, %s, 'fulfilled')
+                    """,
+                    (user.id, price, acc_id),
+                )
+                conn.commit()
+                assigned_account = {"id": acc_id, "email": email}
+            else:
+                cur.execute(
+                    "UPDATE users SET balance_usd = balance_usd + %s WHERE telegram_id = %s",
+                    (price, user.id),
+                )
+                conn.commit()
+
+    if assigned_account:
+        await query.edit_message_text(
+            "✨ <b>Disney+ Account Delivered!</b>\n\n"
+            f"{em('emoji_mail')} Email: <code>{html.escape(assigned_account['email'])}</code>\n"
+            f"{em('emoji_key')} Login / Reset: <i>Use the email on Disney+, then tap below for your code or reset link.</i>\n"
+            f"{em('emoji_lock')} Mail Access: <b>30 Days</b>\n\n"
+            "<i>You can also use 'Get Mail Code / HH' on the main menu anytime.</i>",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([
+                [styled_btn("Get Code / Reset Link", callback_data=f"get_code_{assigned_account['id']}", style="primary", emoji_key="emoji_lock")],
+                [styled_btn("Main Menu", callback_data="back_home", style="success", emoji_key="emoji_back")],
+            ]),
+        )
+        await context.bot.send_message(
+            chat_id=ADMIN_CHAT_ID,
+            text=(
+                "✨ <b>Disney+ Sold</b>\n"
+                f"User: <code>{user.id}</code> (@{html.escape(user.username or 'N/A')})\n"
+                f"Account: <code>{html.escape(assigned_account['email'])}</code>\n"
+                f"Paid: <code>${price:.2f} USD</code> (Wallet)"
+            ),
+            parse_mode="HTML",
+        )
+    else:
+        await query.edit_message_text(
+            f"{em('emoji_warn')} No <b>Disney+</b> stock available right now. "
+            f"<b>${price:.2f} USD</b> has been automatically refunded to your wallet.",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([
+                [styled_btn("Back to Shop", callback_data="menu_shop", style="primary", emoji_key="emoji_shop")],
+                [styled_btn("Contact Support", callback_data="menu_support", style="success", emoji_key="emoji_support")],
+            ]),
+        )
+        await context.bot.send_message(
+            chat_id=ADMIN_CHAT_ID,
+            text=f"{em('emoji_report')} <b>Disney+ Stock Empty</b> — User <code>{user.id}</code> refunded <code>${price:.2f}</code>.",
+            parse_mode="HTML",
+        )
+
+
 async def buy_netflix_country(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     await query.answer()
@@ -1658,7 +1839,7 @@ async def buy_netflix_country(update: Update, context: ContextTypes.DEFAULT_TYPE
                     """
                     SELECT id, email, password
                     FROM netflix_accounts
-                    WHERE status = 'available' AND stock_type = 'new' AND country = %s
+                    WHERE status = 'available' AND service = 'netflix' AND stock_type = 'new' AND country = %s
                     ORDER BY id ASC
                     FOR UPDATE SKIP LOCKED
                     LIMIT 1
@@ -1779,17 +1960,17 @@ async def cmd_addaccount_start(update: Update, context: ContextTypes.DEFAULT_TYP
     context.user_data["prefill_account"] = " ".join(context.args).strip()
 
     await update.message.reply_text(
-        f"{em('emoji_box')} <b>Where do you want to add this account?</b>",
+        f"{em('emoji_box')} <b>Select Service to add stock:</b>",
         parse_mode="HTML",
         reply_markup=InlineKeyboardMarkup([
             [
-                styled_btn("New Stock", callback_data="addtype_new", style="primary", emoji_key="emoji_shop"),
-                styled_btn("Replacement Stock", callback_data="addtype_replacement", style="success", emoji_key="emoji_refresh"),
+                styled_btn("Netflix", callback_data="addsvc_netflix", style="primary", emoji_key="emoji_netflix"),
+                styled_btn("Disney+ (Email only)", callback_data="addsvc_disney", style="success"),
             ],
             [styled_btn("Cancel", callback_data="back_home", style="danger", emoji_key="emoji_cross")],
         ]),
     )
-    return WAITING_ADD_STOCK_TYPE
+    return WAITING_ADD_SERVICE
 
 
 async def cmd_addbulk_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -1799,7 +1980,55 @@ async def cmd_addbulk_start(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     context.user_data["prefill_account"] = ""
 
     await update.message.reply_text(
-        f"{em('emoji_box')} <b>Where do you want to add bulk stock?</b>",
+        f"{em('emoji_box')} <b>Select Service for bulk stock:</b>",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([
+            [
+                styled_btn("Netflix", callback_data="addsvc_netflix", style="primary", emoji_key="emoji_netflix"),
+                styled_btn("Disney+ (Email only)", callback_data="addsvc_disney", style="success"),
+            ],
+            [styled_btn("Cancel", callback_data="back_home", style="danger", emoji_key="emoji_cross")],
+        ]),
+    )
+    return WAITING_ADD_SERVICE
+
+
+async def handle_add_service(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    await query.answer()
+    service = "disney" if query.data == "addsvc_disney" else "netflix"
+    context.user_data["add_service"] = service
+
+    if service == "disney":
+        context.user_data["add_stock_type"] = "new"
+        context.user_data["add_country"] = "global"
+        mode = context.user_data.get("add_mode", "single")
+        prefill = context.user_data.get("prefill_account", "")
+
+        if mode == "single" and "@" in prefill:
+            ok, msg = add_single_account(
+                prefill, "", stock_type="new", country="global", service="disney"
+            )
+            await query.edit_message_text(f"{em('emoji_check') if ok else em('emoji_warn')} {msg}", parse_mode="HTML")
+            return ConversationHandler.END
+
+        if mode == "single":
+            await query.edit_message_text(
+                "✨ Adding to <b>DISNEY+ (Email Only)</b>\n\n"
+                "Send the email address (e.g. <code>user@example.com</code>), or /cancel:",
+                parse_mode="HTML",
+            )
+            return WAITING_SINGLE_ACCOUNT
+
+        await query.edit_message_text(
+            "✨ Adding Bulk to <b>DISNEY+ (Email Only)</b>\n\n"
+            "Paste one email per line (no password needed), or /cancel:",
+            parse_mode="HTML",
+        )
+        return WAITING_BULK_ACCOUNTS
+
+    await query.edit_message_text(
+        f"{em('emoji_box')} <b>Where do you want to add Netflix stock?</b>",
         parse_mode="HTML",
         reply_markup=InlineKeyboardMarkup([
             [
@@ -1844,20 +2073,20 @@ async def handle_add_country(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     if mode == "single" and ":" in prefill:
         email, password = prefill.split(":", 1)
-        ok, msg = add_single_account(email, password, stock_type=stock_type, country=country)
+        ok, msg = add_single_account(email, password, stock_type=stock_type, country=country, service="netflix")
         await query.edit_message_text(f"{em('emoji_check') if ok else em('emoji_warn')} {msg}", parse_mode="HTML")
         return ConversationHandler.END
 
     if mode == "single":
         await query.edit_message_text(
-            f"{em('emoji_box')} Adding to <b>{stock_type.upper()} / {country_label(country)}</b>\n\n"
+            f"{em('emoji_box')} Adding to <b>NETFLIX / {stock_type.upper()} / {country_label(country)}</b>\n\n"
             "Send the account as <code>email@example.com:password|cookie</code> (or /cancel):",
             parse_mode="HTML",
         )
         return WAITING_SINGLE_ACCOUNT
 
     await query.edit_message_text(
-        f"{em('emoji_box')} Adding Bulk to <b>{stock_type.upper()} / {country_label(country)}</b>\n\n"
+        f"{em('emoji_box')} Adding Bulk to <b>NETFLIX / {stock_type.upper()} / {country_label(country)}</b>\n\n"
         "Paste <code>email:password|cookie</code> lines (one per line), or /cancel:",
         parse_mode="HTML",
     )
@@ -1868,6 +2097,19 @@ async def receive_single_account(update: Update, context: ContextTypes.DEFAULT_T
     if not is_admin(update):
         return ConversationHandler.END
     raw = update.message.text.strip()
+    service = context.user_data.get("add_service", "netflix")
+    stock_type = context.user_data.get("add_stock_type", "new")
+    country = context.user_data.get("add_country", "indo")
+
+    if service == "disney":
+        if ":" in raw:
+            email, password = raw.split(":", 1)
+        else:
+            email, password = raw, ""
+        ok, msg = add_single_account(email, password, stock_type="new", country="global", service="disney")
+        await update.message.reply_text(f"{em('emoji_check') if ok else em('emoji_warn')} {msg}", parse_mode="HTML")
+        return ConversationHandler.END
+
     if ":" not in raw:
         await update.message.reply_text("Format: <code>email:password|cookie</code> or /cancel", parse_mode="HTML")
         return WAITING_SINGLE_ACCOUNT
@@ -1875,8 +2117,9 @@ async def receive_single_account(update: Update, context: ContextTypes.DEFAULT_T
     ok, msg = add_single_account(
         email,
         password,
-        stock_type=context.user_data.get("add_stock_type", "new"),
-        country=context.user_data.get("add_country", "indo"),
+        stock_type=stock_type,
+        country=country,
+        service="netflix",
     )
     await update.message.reply_text(f"{em('emoji_check') if ok else em('emoji_warn')} {msg}", parse_mode="HTML")
     return ConversationHandler.END
@@ -1885,6 +2128,7 @@ async def receive_single_account(update: Update, context: ContextTypes.DEFAULT_T
 async def cmd_addbulk_receive(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     if not is_admin(update):
         return ConversationHandler.END
+    service = context.user_data.get("add_service", "netflix")
     stock_type = context.user_data.get("add_stock_type", "new")
     country = context.user_data.get("add_country", "indo")
     added, skipped = 0, 0
@@ -1892,17 +2136,24 @@ async def cmd_addbulk_receive(update: Update, context: ContextTypes.DEFAULT_TYPE
         ln = ln.strip()
         if not ln:
             continue
-        if ":" not in ln:
-            skipped += 1
-            continue
-        email, password = ln.split(":", 1)
-        ok, _ = add_single_account(email, password, stock_type=stock_type, country=country)
+        if service == "disney":
+            if ":" in ln:
+                email, password = ln.split(":", 1)
+            else:
+                email, password = ln, ""
+            ok, _ = add_single_account(email, password, stock_type="new", country="global", service="disney")
+        else:
+            if ":" not in ln:
+                skipped += 1
+                continue
+            email, password = ln.split(":", 1)
+            ok, _ = add_single_account(email, password, stock_type=stock_type, country=country, service="netflix")
         if ok:
             added += 1
         else:
             skipped += 1
     await update.message.reply_text(
-        f"{em('emoji_check')} Added <b>{added}</b> to <b>{stock_type.upper()} / {country_label(country)}</b> (skipped <b>{skipped}</b>).",
+        f"{em('emoji_check')} Added <b>{added}</b> to <b>{service_label(service).upper()} / {stock_type.upper()} / {country_label(country)}</b> (skipped <b>{skipped}</b>).",
         parse_mode="HTML",
     )
     return ConversationHandler.END
@@ -2051,16 +2302,36 @@ async def cmd_setprice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if not is_admin(update):
         return
     if not context.args:
-        await update.message.reply_text(f"Current price: <b>${get_account_price_usd():.2f}</b>", parse_mode="HTML")
+        await update.message.reply_text(
+            f"Current Netflix price: <b>${get_account_price_usd():.2f}</b>\n"
+            f"Current Disney+ price: <b>${get_disney_price_usd():.2f}</b>",
+            parse_mode="HTML",
+        )
         return
     try:
         p = Decimal(context.args[0])
         if p <= 0:
             raise ValueError()
         set_account_price_usd(p.quantize(Decimal("0.01")))
-        await update.message.reply_text(f"{em('emoji_check')} Price set to <b>${p:.2f} USD</b>.", parse_mode="HTML")
+        await update.message.reply_text(f"{em('emoji_check')} Netflix price set to <b>${p:.2f} USD</b>.", parse_mode="HTML")
     except Exception:
         await update.message.reply_text("Usage: <code>/setprice 5.00</code>", parse_mode="HTML")
+
+
+async def cmd_setdisneyprice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update):
+        return
+    if not context.args:
+        await update.message.reply_text(f"Current Disney+ price: <b>${get_disney_price_usd():.2f}</b>", parse_mode="HTML")
+        return
+    try:
+        p = Decimal(context.args[0])
+        if p <= 0:
+            raise ValueError()
+        set_disney_price_usd(p.quantize(Decimal("0.01")))
+        await update.message.reply_text(f"{em('emoji_check')} Disney+ price set to <b>${p:.2f} USD</b>.", parse_mode="HTML")
+    except Exception:
+        await update.message.reply_text("Usage: <code>/setdisneyprice 4.00</code>", parse_mode="HTML")
 
 
 async def cmd_setchannel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2120,24 +2391,27 @@ async def cmd_stock(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT stock_type, country, COUNT(*)
+                SELECT service, stock_type, country, COUNT(*)
                 FROM netflix_accounts
                 WHERE status = 'available'
-                GROUP BY stock_type, country
+                GROUP BY service, stock_type, country
                 """
             )
-            avail = {(r[0], r[1]): r[2] for r in cur.fetchall()}
+            avail = {(r[0], r[1], r[2]): r[3] for r in cur.fetchall()}
             cur.execute("SELECT status, COUNT(*) FROM netflix_accounts GROUP BY status")
             totals = dict(cur.fetchall())
 
+    disney_avail = sum(v for (svc, _, _), v in avail.items() if svc == "disney")
     await update.message.reply_text(
-        f"{em('emoji_box')} <b>Stock</b> (Price: <b>${get_account_price_usd():.2f}</b>)\n\n"
-        f"<b>New Stock (Available):</b>\n"
-        f"• 🇮🇩 Indo: <b>{avail.get(('new', 'indo'), 0)}</b>\n"
-        f"• 🇲🇾 Malay: <b>{avail.get(('new', 'malay'), 0)}</b>\n\n"
-        f"<b>Replacement Stock (Available):</b>\n"
-        f"• 🇮🇩 Indo: <b>{avail.get(('replacement', 'indo'), 0)}</b>\n"
-        f"• 🇲🇾 Malay: <b>{avail.get(('replacement', 'malay'), 0)}</b>\n\n"
+        f"{em('emoji_box')} <b>Stock</b>\n"
+        f"(Netflix: <b>${get_account_price_usd():.2f}</b> | Disney+: <b>${get_disney_price_usd():.2f}</b>)\n\n"
+        f"<b>Netflix New Stock (Available):</b>\n"
+        f"• 🇮🇩 Indo: <b>{avail.get(('netflix', 'new', 'indo'), 0)}</b>\n"
+        f"• 🇲🇾 Malay: <b>{avail.get(('netflix', 'new', 'malay'), 0)}</b>\n\n"
+        f"<b>Netflix Replacement Stock (Available):</b>\n"
+        f"• 🇮🇩 Indo: <b>{avail.get(('netflix', 'replacement', 'indo'), 0)}</b>\n"
+        f"• 🇲🇾 Malay: <b>{avail.get(('netflix', 'replacement', 'malay'), 0)}</b>\n\n"
+        f"<b>Disney+ Stock (Available):</b> <b>{disney_avail}</b>\n\n"
         f"Sold: <b>{totals.get('sold', 0)}</b> | Checking: <b>{totals.get('checking', 0)}</b> | Invalid: <b>{totals.get('invalid', 0)}</b>",
         parse_mode="HTML",
     )
@@ -2273,13 +2547,14 @@ async def cmd_adminhelp(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
     await update.message.reply_text(
         f"{em('emoji_box')} <b>Admin Commands</b>\n\n"
-        "• <code>/addaccount</code> — Add 1 account (asks New/Rep + Indo/Malay)\n"
-        "• <code>/addbulk</code> — Add multiple accounts (asks New/Rep + Indo/Malay)\n"
+        "• <code>/addaccount</code> — Add 1 account (Netflix or Disney+)\n"
+        "• <code>/addbulk</code> — Add multiple accounts (Netflix or Disney+)\n"
         "• <code>/resetpass email@domain.com:BR</code> — Send password reset via proxy\n"
-        "• <code>/stock</code> — View New &amp; Replacement stock by country\n"
+        "• <code>/stock</code> — View Netflix &amp; Disney+ stock\n"
         "• <code>/renew &lt;email&gt; [days]</code> — Extend buyer's mail access\n"
         "• <code>/setemojis</code> + up to 20 Premium emojis — Save all custom icons\n"
         "• <code>/setprice 5.00</code> — Set Netflix Monthly price\n"
+        "• <code>/setdisneyprice 4.00</code> — Set Disney+ price\n"
         "• <code>/setchannel https://t.me/yourchannel</code> — Set Channel link\n"
         "• <code>/stats</code> — View users, deposits, orders &amp; IMAP status\n"
         "• <code>/user &lt;user_id&gt;</code> — Inspect a specific user\n"
@@ -2313,6 +2588,7 @@ def main() -> None:
             WAITING_DEPOSIT_TX: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_deposit_tx)],
             WAITING_BULK_ACCOUNTS: [MessageHandler(filters.TEXT & ~filters.COMMAND, cmd_addbulk_receive)],
             WAITING_MAIL_LOOKUP: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_mail_lookup)],
+            WAITING_ADD_SERVICE: [CallbackQueryHandler(handle_add_service, pattern=r"^addsvc_(netflix|disney)$")],
             WAITING_ADD_STOCK_TYPE: [CallbackQueryHandler(handle_add_stock_type, pattern=r"^addtype_(new|replacement)$")],
             WAITING_ADD_COUNTRY: [CallbackQueryHandler(handle_add_country, pattern=r"^addcountry_(indo|malay)$")],
             WAITING_SINGLE_ACCOUNT: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_single_account)],
@@ -2331,6 +2607,7 @@ def main() -> None:
     app.add_handler(CommandHandler("resetpass", cmd_resetpass))
     app.add_handler(CommandHandler("setemojis", cmd_setemojis))
     app.add_handler(CommandHandler("setprice", cmd_setprice))
+    app.add_handler(CommandHandler("setdisneyprice", cmd_setdisneyprice))
     app.add_handler(CommandHandler("setchannel", cmd_setchannel))
     app.add_handler(CommandHandler("addbalance", cmd_addbalance))
     app.add_handler(CommandHandler("stock", cmd_stock))
@@ -2354,6 +2631,7 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(deposit_qris, pattern="^deposit_qris$"))
     app.add_handler(CallbackQueryHandler(qris_deposit_done, pattern="^qris_deposit_done$"))
     app.add_handler(CallbackQueryHandler(buy_netflix_country, pattern=r"^buy_netflix_(indo|malay)$"))
+    app.add_handler(CallbackQueryHandler(buy_disney, pattern="^buy_disney$"))
     app.add_handler(CallbackQueryHandler(start, pattern="^back_home$"))
 
     print("Bot is running...")
