@@ -60,7 +60,8 @@ KNOWN_TOKENS = {
     WAITING_ADD_COUNTRY,
     WAITING_SINGLE_ACCOUNT,
     WAITING_REPORT_SS,
-) = range(1, 9)
+    WAITING_BULK_RESET,
+) = range(1, 10)
 
 EMOJI_SETTING_KEYS = [
     "emoji_shop",      # 1
@@ -417,7 +418,6 @@ def _extract_email_parts(msg) -> tuple[str, str]:
 def _html_to_clean_text(raw_html: str) -> str:
     if not raw_html:
         return ""
-    # Remove <style>, <script>, and <head> blocks so CSS colors like #707070 never leak into text
     cleaned = re.sub(r"<(style|script|head)\b[^>]*>.*?</\1>", " ", raw_html, flags=re.IGNORECASE | re.DOTALL)
     cleaned = re.sub(r"<!--.*?-->", " ", cleaned, flags=re.DOTALL)
     cleaned = re.sub(r"<[^>]+>", " ", cleaned)
@@ -426,10 +426,8 @@ def _html_to_clean_text(raw_html: str) -> str:
 
 
 def _extract_otp_code(plain_text: str, is_disney: bool) -> str | None:
-    # Remove URLs and hex color strings so they never produce false digits
     text = re.sub(r"https?://\S+", " ", plain_text)
     text = re.sub(r"#[0-9a-fA-F]{3,8}\b", " ", text)
-    # Remove common copyright/year patterns like "© 2026" or "2026 Disney"
     text = re.sub(r"(?:©|copyright)\s*20\d{2}", " ", text, flags=re.IGNORECASE)
 
     def _is_valid_code(c: str) -> bool:
@@ -438,13 +436,11 @@ def _extract_otp_code(plain_text: str, is_disney: bool) -> str | None:
         return True
 
     if is_disney:
-        # Disney+ one-time passcodes are 6 digits
         patterns = [
             r"(?:passcode|one-time|verification|security|enter this|use this|code)[^0-9]{0,80}\b(\d{6})\b",
             r"\b(\d{6})\b",
         ]
     else:
-        # Netflix sign-in / verification codes are typically 4 digits (sometimes 6)
         patterns = [
             r"(?:code|sign-in|sign in|verify|verification|passcode|one-time)[^0-9]{0,80}\b(\d{4,6})\b",
             r"\b(\d{4})\b",
@@ -537,7 +533,6 @@ def fetch_netflix_mail_sync(target_email: str, max_age_minutes: int = 20) -> tup
             disney_only = is_disney and not is_netflix
             brand = "Disney+" if disney_only else "Netflix"
 
-            # Prefer plain text if present, otherwise clean HTML with <style>/<script> stripped
             clean_plain = " ".join(raw_text.split()) if raw_text.strip() else _html_to_clean_text(raw_html)
             if not clean_plain:
                 clean_plain = _html_to_clean_text(combined_raw)
@@ -684,6 +679,21 @@ async def trigger_netflix_reset_sync(target_email: str, country_code: str) -> tu
             return False, "Clicked submit, but Netflix did not confirm 'Email Sent' (rate limit or captcha)."
         finally:
             await browser.close()
+
+
+def _parse_reset_line(line: str) -> tuple[str, str] | None:
+    cleaned = line.strip()
+    if not cleaned or cleaned.startswith("#"):
+        return None
+    if ":" in cleaned:
+        email_part, cc_part = cleaned.split(":", 1)
+        cc = cc_part.strip().upper() or "US"
+    else:
+        email_part, cc = cleaned, "US"
+    target_email = email_part.strip().lower()
+    if "@" not in target_email or " " in target_email:
+        return None
+    return target_email, cc
 
 
 async def get_bnb_usd_price(client: httpx.AsyncClient) -> Decimal | None:
@@ -2247,6 +2257,104 @@ async def cmd_resetpass(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await status_msg.edit_text(f"{icon} {msg}", parse_mode="HTML")
 
 
+async def cmd_bulkreset_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    if not is_admin(update):
+        return ConversationHandler.END
+
+    await update.message.reply_text(
+        f"{em('emoji_refresh')} <b>Bulk Password Reset</b>\n\n"
+        "Paste one account per line in <code>email:CC</code> format (default is <code>US</code> if no country is given):\n"
+        "<code>user1@domain.com:BR\nuser2@domain.com:JP\nuser3@domain.com:US</code>\n\n"
+        "Send /cancel to abort.",
+        parse_mode="HTML",
+    )
+    return WAITING_BULK_RESET
+
+
+async def cmd_bulkreset_receive(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    if not is_admin(update):
+        return ConversationHandler.END
+
+    lines = update.message.text.splitlines()
+    jobs: list[tuple[str, str]] = []
+    malformed: list[str] = []
+
+    for raw in lines:
+        if not raw.strip() or raw.strip().startswith("#"):
+            continue
+        parsed = _parse_reset_line(raw)
+        if parsed:
+            jobs.append(parsed)
+        else:
+            malformed.append(raw.strip())
+
+    if not jobs:
+        await update.message.reply_text(
+            f"{em('emoji_warn')} No valid <code>email:CC</code> lines found. Send valid lines or /cancel.",
+            parse_mode="HTML",
+        )
+        return WAITING_BULK_RESET
+
+    status_msg = await update.message.reply_text(
+        f"{em('emoji_refresh')} Starting bulk reset for <b>{len(jobs)}</b> account(s)...",
+        parse_mode="HTML",
+    )
+
+    sent: list[str] = []
+    failed: list[str] = [f"{html.escape(m)} (invalid format)" for m in malformed]
+
+    for idx, (target_email, cc) in enumerate(jobs, start=1):
+        try:
+            await status_msg.edit_text(
+                f"{em('emoji_refresh')} Processing <b>[{idx}/{len(jobs)}]</b> "
+                f"<code>{html.escape(target_email)}</code> (<b>{html.escape(cc)}</b>)...",
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+
+        try:
+            ok, msg = await asyncio.wait_for(
+                trigger_netflix_reset_sync(target_email, cc),
+                timeout=60.0,
+            )
+        except asyncio.TimeoutError:
+            ok, msg = False, "Timed out after 60s"
+        except Exception as exc:
+            ok, msg = False, str(exc)
+
+        if ok:
+            sent.append(f"{html.escape(target_email)} ({html.escape(cc)})")
+        else:
+            short_reason = re.sub(r"<[^>]+>", "", msg).strip()[:100]
+            failed.append(f"{html.escape(target_email)} ({html.escape(cc)}) — {html.escape(short_reason)}")
+
+        if idx < len(jobs):
+            await asyncio.sleep(2.5)
+
+    sent_block = "\n".join(f"• <code>{s}</code>" for s in sent) or "<i>None</i>"
+    failed_block = "\n".join(f"• {f}" for f in failed) or "<i>None</i>"
+
+    summary = (
+        f"{em('emoji_check')} <b>Bulk Reset Complete</b> "
+        f"(Sent: <b>{len(sent)}</b> | Failed: <b>{len(failed)}</b>)\n\n"
+        f"<b>Sent:</b>\n{sent_block}\n\n"
+        f"<b>Not Sent / Failed:</b>\n{failed_block}"
+    )
+
+    if len(summary) <= 4000:
+        await status_msg.edit_text(summary, parse_mode="HTML")
+    else:
+        await status_msg.edit_text(
+            f"{em('emoji_check')} Bulk reset complete: <b>{len(sent)}</b> sent, <b>{len(failed)}</b> failed.",
+            parse_mode="HTML",
+        )
+        for chunk_start in range(0, len(summary), 3800):
+            await update.message.reply_text(summary[chunk_start:chunk_start + 3800], parse_mode="HTML")
+
+    return ConversationHandler.END
+
+
 # --- OTHER ADMIN COMMANDS ---
 
 async def cmd_renew(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2596,6 +2704,7 @@ async def cmd_adminhelp(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "• <code>/addaccount</code> — Add 1 account (Netflix or Disney+)\n"
         "• <code>/addbulk</code> — Add multiple accounts (Netflix or Disney+)\n"
         "• <code>/resetpass email@domain.com:BR</code> — Send password reset via proxy\n"
+        "• <code>/bulkreset</code> — Paste multiple <code>email:CC</code> lines to reset one by one\n"
         "• <code>/stock</code> — View Netflix &amp; Disney+ stock\n"
         "• <code>/renew &lt;email&gt; [days]</code> — Extend buyer's mail access\n"
         "• <code>/setemojis</code> + up to 20 Premium emojis — Save all custom icons\n"
@@ -2629,6 +2738,7 @@ def main() -> None:
             CallbackQueryHandler(report_pick_account, pattern=r"^report_pick_\d+$"),
             CommandHandler("addaccount", cmd_addaccount_start),
             CommandHandler("addbulk", cmd_addbulk_start),
+            CommandHandler("bulkreset", cmd_bulkreset_start),
         ],
         states={
             WAITING_DEPOSIT_TX: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_deposit_tx)],
@@ -2639,6 +2749,7 @@ def main() -> None:
             WAITING_ADD_COUNTRY: [CallbackQueryHandler(handle_add_country, pattern=r"^addcountry_(indo|malay)$")],
             WAITING_SINGLE_ACCOUNT: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_single_account)],
             WAITING_REPORT_SS: [MessageHandler(filters.PHOTO | (filters.TEXT & ~filters.COMMAND), receive_report_screenshot)],
+            WAITING_BULK_RESET: [MessageHandler(filters.TEXT & ~filters.COMMAND, cmd_bulkreset_receive)],
         },
         fallbacks=[
             CommandHandler("start", start),
