@@ -645,14 +645,22 @@ def fetch_reset_link_sync(target_email: str, max_age_minutes: int = 30) -> tuple
             if target_lower not in recipients and target_lower not in combined.lower():
                 continue
 
+            # Match actual tokenised reset links (not bare /LoginHelp)
             m = re.search(
-                r"https://(?:www\.)?(?:netflix|disneyplus)\.com/(?:password|LoginHelp|identity/reset-password)[^\s\"'<>]+",
+                r"https://(?:www\.)?netflix\.com/password\?[^\s\"'<>]+",
                 combined,
                 re.IGNORECASE,
             )
+            if not m:
+                m = re.search(
+                    r"https://(?:www\.)?disneyplus\.com/identity/reset-password[^\s\"'<>]+",
+                    combined,
+                    re.IGNORECASE,
+                )
             if m:
+                clean_url = html.unescape(m.group(0)).rstrip(").,]")
                 mail.logout()
-                return True, html.unescape(m.group(0))
+                return True, clean_url
 
         mail.logout()
         return False, f"No password reset link found for {target_email} in the last {max_age_minutes} minutes."
@@ -781,11 +789,40 @@ async def change_password_via_link_sync(
             )
             page = await context.new_page()
             await page.goto(reset_url, wait_until="domcontentloaded", timeout=45000)
+            await page.wait_for_timeout(2000)
+
+            # Dismiss EU/FR cookie banner if shown
+            for cookie_sel in [
+                'button:has-text("Accept")',
+                'button:has-text("Accepter")',
+                'button[data-uia="cookie-disclosure-button-accept"]',
+            ]:
+                btn = page.locator(cookie_sel).first
+                if await btn.count() > 0:
+                    try:
+                        await btn.click(timeout=3000)
+                        await page.wait_for_timeout(500)
+                        break
+                    except Exception:
+                        pass
 
             pwd_input = page.locator(
-                'input[name="newPassword"], input[data-uia="newPassword"], input[type="password"]'
+                'input[name="newPassword"], '
+                'input[data-uia="newPassword"], '
+                'input[autocomplete="new-password"], '
+                'input[type="password"]'
             ).first
-            await pwd_input.wait_for(state="visible", timeout=20000)
+
+            try:
+                await pwd_input.wait_for(state="visible", timeout=20000)
+            except Exception:
+                snippet = " ".join((await page.inner_text("body")).split())[:200]
+                return False, (
+                    f"Password input not found.\n"
+                    f"URL: <code>{html.escape(page.url[:120])}</code>\n"
+                    f"Page: <code>{html.escape(snippet)}</code>"
+                )
+
             await pwd_input.fill(new_password)
 
             all_pwds = page.locator('input[type="password"]')
@@ -794,8 +831,10 @@ async def change_password_via_link_sync(
 
             save_btn = page.locator(
                 'button[data-uia="btn-save"], '
+                'button[data-uia*="save"], '
                 'button[type="submit"], '
                 'button:has-text("Save"), '
+                'button:has-text("Enregistrer"), '
                 'button:has-text("Submit")'
             ).first
             await save_btn.wait_for(state="visible", timeout=15000)
