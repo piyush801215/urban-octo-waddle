@@ -591,6 +591,75 @@ def fetch_netflix_mail_sync(target_email: str, max_age_minutes: int = 20) -> tup
         return False, "IMAP Error", f"{em('emoji_warn')} IMAP check failed: {html.escape(str(e))}"
 
 
+def fetch_reset_link_sync(target_email: str, max_age_minutes: int = 30) -> tuple[bool, str]:
+    if not IMAP_EMAIL or not IMAP_APP_PASSWORD:
+        return False, "IMAP is not configured."
+
+    target_lower = target_email.strip().lower()
+    cutoff = datetime.now(timezone.utc) - timedelta(minutes=max_age_minutes)
+
+    try:
+        mail = imaplib.IMAP4_SSL(IMAP_HOST, 993)
+        mail.login(IMAP_EMAIL, IMAP_APP_PASSWORD)
+        status, select_data = mail.select("INBOX", readonly=True)
+        if status != "OK" or not select_data or not select_data[0]:
+            mail.logout()
+            return False, "Inbox empty."
+
+        total_msgs = int(select_data[0])
+        start_id = max(1, total_msgs - 29)
+        msg_ids = [str(i).encode() for i in range(start_id, total_msgs + 1)]
+
+        for msg_id in reversed(msg_ids):
+            status, msg_data = mail.fetch(msg_id, "(RFC822)")
+            if status != "OK" or not msg_data or not isinstance(msg_data[0], tuple):
+                continue
+            msg = email_lib.message_from_bytes(msg_data[0][1])
+
+            date_hdr = msg.get("Date")
+            if date_hdr:
+                try:
+                    msg_dt = parsedate_to_datetime(date_hdr)
+                    if msg_dt.tzinfo is None:
+                        msg_dt = msg_dt.replace(tzinfo=timezone.utc)
+                    if msg_dt < cutoff:
+                        continue
+                except Exception:
+                    pass
+
+            recipients = " ".join(
+                filter(
+                    None,
+                    [
+                        msg.get("To", ""),
+                        msg.get("Delivered-To", ""),
+                        msg.get("X-Original-To", ""),
+                        msg.get("X-Forwarded-To", ""),
+                        msg.get("Cc", ""),
+                    ],
+                )
+            ).lower()
+
+            raw_text, raw_html = _extract_email_parts(msg)
+            combined = raw_text + "\n" + raw_html
+            if target_lower not in recipients and target_lower not in combined.lower():
+                continue
+
+            m = re.search(
+                r"https://(?:www\.)?(?:netflix|disneyplus)\.com/(?:password|LoginHelp|identity/reset-password)[^\s\"'<>]+",
+                combined,
+                re.IGNORECASE,
+            )
+            if m:
+                mail.logout()
+                return True, html.unescape(m.group(0))
+
+        mail.logout()
+        return False, f"No password reset link found for {target_email} in the last {max_age_minutes} minutes."
+    except Exception as e:
+        return False, f"IMAP error: {e}"
+
+
 async def trigger_netflix_reset_sync(target_email: str, country_code: str) -> tuple[bool, str]:
     cc = country_code.strip().lower()
     if not cc or cc == "us":
@@ -677,6 +746,77 @@ async def trigger_netflix_reset_sync(target_email: str, country_code: str) -> tu
                 return True, f"Done! Reset email sent to <code>{html.escape(target_email)}</code> via <b>{cc.upper() or 'US'}</b> proxy."
 
             return False, "Clicked submit, but Netflix did not confirm 'Email Sent' (rate limit or captcha)."
+        finally:
+            await browser.close()
+
+
+async def change_password_via_link_sync(
+    reset_url: str, new_password: str, country_code: str = "US"
+) -> tuple[bool, str]:
+    cc = country_code.strip().lower()
+    launch_kwargs: dict = {"headless": True}
+    if PROXY_SERVER:
+        proxy_user = PROXY_USERNAME
+        proxy_cc = "gb" if cc == "uk" else cc
+        if proxy_cc and proxy_user and "__cr." not in proxy_user:
+            proxy_user = f"{proxy_user}__cr.{proxy_cc}"
+        proxy_cfg: dict = {"server": PROXY_SERVER}
+        if proxy_user:
+            proxy_cfg["username"] = proxy_user
+        if PROXY_PASSWORD:
+            proxy_cfg["password"] = PROXY_PASSWORD
+        launch_kwargs["proxy"] = proxy_cfg
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(**launch_kwargs)
+        try:
+            context = await browser.new_context(
+                locale="en-US",
+                extra_http_headers={"Accept-Language": "en-US,en;q=0.9"},
+                user_agent=(
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/131.0.0.0 Safari/537.36"
+                ),
+            )
+            page = await context.new_page()
+            await page.goto(reset_url, wait_until="domcontentloaded", timeout=45000)
+
+            pwd_input = page.locator(
+                'input[name="newPassword"], input[data-uia="newPassword"], input[type="password"]'
+            ).first
+            await pwd_input.wait_for(state="visible", timeout=20000)
+            await pwd_input.fill(new_password)
+
+            all_pwds = page.locator('input[type="password"]')
+            if await all_pwds.count() > 1:
+                await all_pwds.nth(1).fill(new_password)
+
+            save_btn = page.locator(
+                'button[data-uia="btn-save"], '
+                'button[type="submit"], '
+                'button:has-text("Save"), '
+                'button:has-text("Submit")'
+            ).first
+            await save_btn.wait_for(state="visible", timeout=15000)
+            await save_btn.click(timeout=15000)
+
+            await page.wait_for_timeout(4500)
+            body_text = (await page.inner_text("body")).lower()
+
+            alert = page.locator('[data-uia*="alert"], .ui-message-contents, [role="alert"]').first
+            if await alert.count() > 0:
+                err_txt = (await alert.inner_text()).strip()
+                if err_txt:
+                    return False, f"Message: {html.escape(err_txt)}"
+
+            if any(k in body_text for k in ["password has been changed", "password updated", "browse", "who's watching"]):
+                return True, f"Password changed to <code>{html.escape(new_password)}</code>"
+
+            if not await pwd_input.is_visible():
+                return True, f"Password submitted (new password: <code>{html.escape(new_password)}</code>)"
+
+            return False, "Submitted, but could not confirm password change (link expired or captcha)."
         finally:
             await browser.close()
 
@@ -2257,6 +2397,62 @@ async def cmd_resetpass(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await status_msg.edit_text(f"{icon} {msg}", parse_mode="HTML")
 
 
+async def cmd_changepass(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update):
+        return
+    if len(context.args) < 2:
+        await update.message.reply_text(
+            "Usage: <code>/changepass email@domain.com:CC NewPass123</code>\n"
+            "(<code>:CC</code> is optional, defaults to <code>US</code>)",
+            parse_mode="HTML",
+        )
+        return
+
+    raw_target = context.args[0].strip()
+    new_password = context.args[1].strip()
+    if ":" in raw_target:
+        target_email, cc = raw_target.split(":", 1)
+    else:
+        target_email, cc = raw_target, "US"
+    target_email = target_email.strip().lower()
+    cc = cc.strip().upper() or "US"
+
+    status_msg = await update.message.reply_text(
+        f"{em('emoji_refresh')} Looking for reset link for <code>{html.escape(target_email)}</code>...",
+        parse_mode="HTML",
+    )
+
+    try:
+        ok, link_or_err = await asyncio.wait_for(
+            asyncio.to_thread(fetch_reset_link_sync, target_email, 30),
+            timeout=25.0,
+        )
+    except asyncio.TimeoutError:
+        ok, link_or_err = False, "Timed out checking IMAP."
+
+    if not ok:
+        await status_msg.edit_text(f"{em('emoji_warn')} {html.escape(link_or_err)}", parse_mode="HTML")
+        return
+
+    await status_msg.edit_text(
+        f"{em('emoji_refresh')} Reset link found. Changing password via <b>{cc}</b> proxy...",
+        parse_mode="HTML",
+    )
+
+    try:
+        changed, result_msg = await asyncio.wait_for(
+            change_password_via_link_sync(link_or_err, new_password, cc),
+            timeout=60.0,
+        )
+    except asyncio.TimeoutError:
+        changed, result_msg = False, "Timed out after 60s."
+    except Exception as exc:
+        changed, result_msg = False, f"Error: {html.escape(str(exc))}"
+
+    icon = em("emoji_check") if changed else em("emoji_warn")
+    await status_msg.edit_text(f"{icon} <b>{html.escape(target_email)}</b>: {result_msg}", parse_mode="HTML")
+
+
 async def cmd_bulkreset_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     if not is_admin(update):
         return ConversationHandler.END
@@ -2704,6 +2900,7 @@ async def cmd_adminhelp(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "• <code>/addaccount</code> — Add 1 account (Netflix or Disney+)\n"
         "• <code>/addbulk</code> — Add multiple accounts (Netflix or Disney+)\n"
         "• <code>/resetpass email@domain.com:BR</code> — Send password reset via proxy\n"
+        "• <code>/changepass email@domain.com:BR NewPass</code> — Change password using latest reset link\n"
         "• <code>/bulkreset</code> — Paste multiple <code>email:CC</code> lines to reset one by one\n"
         "• <code>/stock</code> — View Netflix &amp; Disney+ stock\n"
         "• <code>/renew &lt;email&gt; [days]</code> — Extend buyer's mail access\n"
@@ -2762,6 +2959,7 @@ def main() -> None:
     app.add_handler(conv_handler)
     app.add_handler(CommandHandler("renew", cmd_renew))
     app.add_handler(CommandHandler("resetpass", cmd_resetpass))
+    app.add_handler(CommandHandler("changepass", cmd_changepass))
     app.add_handler(CommandHandler("setemojis", cmd_setemojis))
     app.add_handler(CommandHandler("setprice", cmd_setprice))
     app.add_handler(CommandHandler("setdisneyprice", cmd_setdisneyprice))
