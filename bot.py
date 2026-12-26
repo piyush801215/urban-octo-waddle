@@ -61,7 +61,9 @@ KNOWN_TOKENS = {
     WAITING_SINGLE_ACCOUNT,
     WAITING_REPORT_SS,
     WAITING_BULK_RESET,
-) = range(1, 10)
+    WAITING_BULK_CHANGEPASS_PW,
+    WAITING_BULK_CHANGEPASS_LIST,
+) = range(1, 12)
 
 EMOJI_SETTING_KEYS = [
     "emoji_shop",      # 1
@@ -2492,6 +2494,149 @@ async def cmd_changepass(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     await status_msg.edit_text(f"{icon} <b>{html.escape(target_email)}</b>: {result_msg}", parse_mode="HTML")
 
 
+async def cmd_bulkchangepass_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    if not is_admin(update):
+        return ConversationHandler.END
+
+    context.user_data.pop("bulk_cp_password", None)
+    await update.message.reply_text(
+        f"{em('emoji_key')} <b>Bulk Password Change</b>\n\n"
+        "Step 1/2: Send the <b>new password</b> to apply to all accounts (e.g. <code>xxccvv24</code>), or /cancel.",
+        parse_mode="HTML",
+    )
+    return WAITING_BULK_CHANGEPASS_PW
+
+
+async def cmd_bulkchangepass_password(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    if not is_admin(update):
+        return ConversationHandler.END
+
+    new_password = update.message.text.strip()
+    if len(new_password) < 4 or any(ch.isspace() for ch in new_password):
+        await update.message.reply_text(
+            f"{em('emoji_warn')} Password must be at least 4 characters with no spaces. Try again or /cancel.",
+            parse_mode="HTML",
+        )
+        return WAITING_BULK_CHANGEPASS_PW
+
+    context.user_data["bulk_cp_password"] = new_password
+    await update.message.reply_text(
+        f"{em('emoji_refresh')} Step 2/2: Paste one account per line in <code>email:CC</code> format "
+        "(defaults to <code>US</code> if no country is given):\n"
+        "<code>eidan1212021996@outlook.com:FR\nuser2@domain.com:BR</code>\n\n"
+        "Send /cancel to abort.",
+        parse_mode="HTML",
+    )
+    return WAITING_BULK_CHANGEPASS_LIST
+
+
+async def cmd_bulkchangepass_receive(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    if not is_admin(update):
+        return ConversationHandler.END
+
+    new_password = context.user_data.get("bulk_cp_password", "")
+    if not new_password:
+        await update.message.reply_text(
+            f"{em('emoji_warn')} Session expired. Run /bulkchangepass again.",
+            parse_mode="HTML",
+        )
+        return ConversationHandler.END
+
+    jobs: list[tuple[str, str]] = []
+    malformed: list[str] = []
+
+    for raw in update.message.text.splitlines():
+        cleaned = raw.strip()
+        if not cleaned or cleaned.startswith("#"):
+            continue
+        parsed = _parse_reset_line(cleaned)
+        if parsed:
+            jobs.append(parsed)
+        else:
+            malformed.append(cleaned)
+
+    if not jobs:
+        await update.message.reply_text(
+            f"{em('emoji_warn')} No valid <code>email:CC</code> lines found. Paste valid lines or /cancel.",
+            parse_mode="HTML",
+        )
+        return WAITING_BULK_CHANGEPASS_LIST
+
+    status_msg = await update.message.reply_text(
+        f"{em('emoji_refresh')} Starting bulk password change for <b>{len(jobs)}</b> account(s)...",
+        parse_mode="HTML",
+    )
+
+    changed: list[str] = []
+    failed: list[str] = [f"{html.escape(m)} (invalid format)" for m in malformed]
+
+    for idx, (target_email, cc) in enumerate(jobs, start=1):
+        try:
+            await status_msg.edit_text(
+                f"{em('emoji_refresh')} Processing <b>[{idx}/{len(jobs)}]</b> "
+                f"<code>{html.escape(target_email)}</code> (<b>{html.escape(cc)}</b>)...",
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+
+        try:
+            ok, link_or_err = await asyncio.wait_for(
+                asyncio.to_thread(fetch_reset_link_sync, target_email, 30),
+                timeout=25.0,
+            )
+        except asyncio.TimeoutError:
+            ok, link_or_err = False, "Timed out checking IMAP."
+
+        if not ok:
+            short_err = re.sub(r"<[^>]+>", "", link_or_err).strip()[:100]
+            failed.append(f"{html.escape(target_email)} ({html.escape(cc)}) — {html.escape(short_err)}")
+        else:
+            try:
+                done, result_msg = await asyncio.wait_for(
+                    change_password_via_link_sync(link_or_err, new_password, cc),
+                    timeout=60.0,
+                )
+            except asyncio.TimeoutError:
+                done, result_msg = False, "Timed out after 60s."
+            except Exception as exc:
+                done, result_msg = False, str(exc)
+
+            if done:
+                changed.append(f"{html.escape(target_email)} ({html.escape(cc)})")
+            else:
+                short_res = re.sub(r"<[^>]+>", "", result_msg).strip()[:100]
+                failed.append(f"{html.escape(target_email)} ({html.escape(cc)}) — {html.escape(short_res)}")
+
+        if idx < len(jobs):
+            await asyncio.sleep(2.5)
+
+    context.user_data.pop("bulk_cp_password", None)
+
+    changed_block = "\n".join(f"• <code>{c}</code>" for c in changed) or "<i>None</i>"
+    failed_block = "\n".join(f"• {f}" for f in failed) or "<i>None</i>"
+
+    summary = (
+        f"{em('emoji_check')} <b>Bulk Password Change Complete</b> "
+        f"(Changed: <b>{len(changed)}</b> | Failed: <b>{len(failed)}</b>)\n"
+        f"New Password: <code>{html.escape(new_password)}</code>\n\n"
+        f"<b>Changed:</b>\n{changed_block}\n\n"
+        f"<b>Not Changed / Failed:</b>\n{failed_block}"
+    )
+
+    if len(summary) <= 4000:
+        await status_msg.edit_text(summary, parse_mode="HTML")
+    else:
+        await status_msg.edit_text(
+            f"{em('emoji_check')} Bulk password change complete: <b>{len(changed)}</b> changed, <b>{len(failed)}</b> failed.",
+            parse_mode="HTML",
+        )
+        for chunk_start in range(0, len(summary), 3800):
+            await update.message.reply_text(summary[chunk_start:chunk_start + 3800], parse_mode="HTML")
+
+    return ConversationHandler.END
+
+
 async def cmd_bulkreset_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     if not is_admin(update):
         return ConversationHandler.END
@@ -2940,6 +3085,7 @@ async def cmd_adminhelp(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "• <code>/addbulk</code> — Add multiple accounts (Netflix or Disney+)\n"
         "• <code>/resetpass email@domain.com:BR</code> — Send password reset via proxy\n"
         "• <code>/changepass email@domain.com:BR NewPass</code> — Change password using latest reset link\n"
+        "• <code>/bulkchangepass</code> — Set one new password, then paste <code>email:CC</code> lines\n"
         "• <code>/bulkreset</code> — Paste multiple <code>email:CC</code> lines to reset one by one\n"
         "• <code>/stock</code> — View Netflix &amp; Disney+ stock\n"
         "• <code>/renew &lt;email&gt; [days]</code> — Extend buyer's mail access\n"
@@ -2958,6 +3104,7 @@ async def cmd_adminhelp(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    context.user_data.pop("bulk_cp_password", None)
     await update.message.reply_text("Cancelled.", reply_markup=home_keyboard())
     return ConversationHandler.END
 
@@ -2975,6 +3122,7 @@ def main() -> None:
             CommandHandler("addaccount", cmd_addaccount_start),
             CommandHandler("addbulk", cmd_addbulk_start),
             CommandHandler("bulkreset", cmd_bulkreset_start),
+            CommandHandler("bulkchangepass", cmd_bulkchangepass_start),
         ],
         states={
             WAITING_DEPOSIT_TX: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_deposit_tx)],
@@ -2986,6 +3134,8 @@ def main() -> None:
             WAITING_SINGLE_ACCOUNT: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_single_account)],
             WAITING_REPORT_SS: [MessageHandler(filters.PHOTO | (filters.TEXT & ~filters.COMMAND), receive_report_screenshot)],
             WAITING_BULK_RESET: [MessageHandler(filters.TEXT & ~filters.COMMAND, cmd_bulkreset_receive)],
+            WAITING_BULK_CHANGEPASS_PW: [MessageHandler(filters.TEXT & ~filters.COMMAND, cmd_bulkchangepass_password)],
+            WAITING_BULK_CHANGEPASS_LIST: [MessageHandler(filters.TEXT & ~filters.COMMAND, cmd_bulkchangepass_receive)],
         },
         fallbacks=[
             CommandHandler("start", start),
