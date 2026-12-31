@@ -5,11 +5,14 @@ from email.utils import parsedate_to_datetime
 from datetime import datetime, timezone, timedelta
 import html
 import imaplib
+import json
 import os
 import re
 from decimal import Decimal
 import httpx
 import psycopg
+from google import genai
+from google.genai import types
 from playwright.async_api import async_playwright
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
@@ -34,6 +37,13 @@ TOS_URL = os.environ.get("TOS_URL", "https://example.com/tos")
 BEP20_WALLET = os.environ.get("BEP20_WALLET", "0xYourBEP20WalletAddressHere").lower()
 QRIS_IMAGE_URL = os.environ.get("QRIS_IMAGE_URL", "")
 BSC_RPC_URL = os.environ.get("BSC_RPC_URL", "https://bsc-dataseed.binance.org/")
+
+# Gemini AI Settings for QRIS Screenshot Validation
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
+
+# Pay Later Settings (2 or 3 days)
+PAYLATER_DAYS = int(os.environ.get("PAYLATER_DAYS", "3"))
 
 # IMAP Settings for Gmail (use a Google App Password, not your main password)
 IMAP_HOST = os.environ.get("IMAP_HOST", "imap.gmail.com").strip()
@@ -71,7 +81,10 @@ INVALID_NETFLIX_SENDERS = {
     WAITING_BULK_RESET,
     WAITING_BULK_CHANGEPASS_PW,
     WAITING_BULK_CHANGEPASS_LIST,
-) = range(1, 12)
+    WAITING_QRIS_PHOTO,
+    WAITING_QRIS_SS,
+    WAITING_PAYLATER_TX,
+) = range(1, 15)
 
 EMOJI_SETTING_KEYS = [
     "emoji_shop",      # 1
@@ -94,6 +107,11 @@ EMOJI_SETTING_KEYS = [
     "emoji_refresh",   # 18
     "emoji_cross",     # 19
     "emoji_back",      # 20
+    "emoji_paylater",  # 21
+    "emoji_qris",      # 22
+    "emoji_disney",    # 23
+    "emoji_ai",        # 24
+    "emoji_fire",      # 25
 ]
 
 EMOJI_FALLBACKS = {
@@ -117,6 +135,11 @@ EMOJI_FALLBACKS = {
     "emoji_refresh": "🔄",
     "emoji_cross": "❌",
     "emoji_back": "⬅️",
+    "emoji_paylater": "🕒",
+    "emoji_qris": "🇮🇩",
+    "emoji_disney": "✨",
+    "emoji_ai": "🤖",
+    "emoji_fire": "🔥",
 }
 
 
@@ -171,6 +194,33 @@ def init_db() -> None:
                     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                 )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS paylater_orders (
+                    id SERIAL PRIMARY KEY,
+                    telegram_id BIGINT NOT NULL,
+                    product_name TEXT NOT NULL,
+                    service TEXT NOT NULL,
+                    country TEXT NOT NULL DEFAULT 'indo',
+                    account_id INTEGER,
+                    amount_usd NUMERIC(10, 4) NOT NULL,
+                    due_at TIMESTAMPTZ NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'unpaid',
+                    payment_method TEXT,
+                    payment_proof TEXT,
+                    ai_verdict TEXT,
+                    reminder_stage INTEGER NOT NULL DEFAULT 0,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    paid_at TIMESTAMPTZ
+                )
+                """
+            )
+            cur.execute(
+                """
+                ALTER TABLE paylater_orders
+                ADD COLUMN IF NOT EXISTS reminder_stage INTEGER NOT NULL DEFAULT 0
                 """
             )
             cur.execute(
@@ -380,6 +430,64 @@ def add_single_account(
         return False, f"DB error for <code>{html.escape(email)}</code>: {html.escape(str(e))}"
 
 
+# --- AI SCREENSHOT VALIDATION ---
+
+async def validate_qris_screenshot_ai(
+    image_bytes: bytes, expected_qris: str, expected_usd: Decimal | None = None
+) -> dict:
+    if not GEMINI_API_KEY:
+        return {
+            "valid": False,
+            "confidence": "low",
+            "merchant": "unknown",
+            "amount_idr": "unknown",
+            "reason": "GEMINI_API_KEY not configured",
+        }
+
+    usd_hint = f" (expected value ~${expected_usd:.2f} USD in IDR)" if expected_usd else ""
+    prompt = (
+        f"You are verifying an Indonesian QRIS payment screenshot for merchant '{expected_qris.upper()}'{usd_hint}.\n"
+        "Check if this is a genuine, COMPLETED/SUCCESSFUL QRIS payment receipt (e.g., Dana, OVO, GoPay, "
+        "ShopeePay, SeaBank, BCA, Mandiri, BRI, BNI, etc.).\n"
+        "Look for:\n"
+        "1. Payment status clearly successful/berhasil (not pending/failed/cancelled).\n"
+        "2. Merchant/recipient name matching or containing the expected merchant if visible.\n"
+        "3. Obvious signs of tampering, mismatched fonts, or non-receipt images.\n\n"
+        'Return ONLY valid JSON: {"valid": true/false, "confidence": "high/medium/low", '
+        '"merchant": "detected name or unknown", "amount_idr": "detected amount or unknown", '
+        '"reason": "short 1-sentence explanation"}'
+    )
+
+    def _call_ai() -> str:
+        with genai.Client(api_key=GEMINI_API_KEY) as client:
+            resp = client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=[
+                    prompt,
+                    types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
+                ],
+                config=types.GenerateContentConfig(
+                    temperature=0.1,
+                    response_mime_type="application/json",
+                ),
+            )
+            return (resp.text or "").strip()
+
+    try:
+        raw = await asyncio.wait_for(asyncio.to_thread(_call_ai), timeout=25.0)
+        return json.loads(raw)
+    except Exception as exc:
+        return {
+            "valid": False,
+            "confidence": "low",
+            "merchant": "unknown",
+            "amount_idr": "unknown",
+            "reason": f"AI error: {exc}",
+        }
+
+
+# --- IMAP HELPERS ---
+
 def _decode_mime_header(value: str) -> str:
     if not value:
         return ""
@@ -440,7 +548,6 @@ def _extract_sender_addr(from_header: str) -> str:
 
 
 def check_netflix_imap_status_sync(target_email: str, lookback_msgs: int = 50) -> tuple[str, str]:
-    """Return (status, detail) where status is 'valid', 'invalid', or 'unknown'."""
     if not IMAP_EMAIL or not IMAP_APP_PASSWORD:
         return "unknown", "IMAP not configured"
 
@@ -448,47 +555,33 @@ def check_netflix_imap_status_sync(target_email: str, lookback_msgs: int = 50) -
     mail = imaplib.IMAP4_SSL(IMAP_HOST, 993)
     try:
         mail.login(IMAP_EMAIL, IMAP_APP_PASSWORD)
-        status, select_data = mail.select("INBOX", readonly=True)
-        if status != "OK" or not select_data or not select_data[0]:
+        status, _ = mail.select('"[Gmail]/All Mail"', readonly=True)
+        if status != "OK":
+            status, _ = mail.select("INBOX", readonly=True)
+        if status != "OK":
             return "unknown", "Inbox unavailable"
 
-        total_msgs = int(select_data[0])
-        if total_msgs <= 0:
-            return "unknown", "Inbox empty"
+        status, data = mail.search(None, "TEXT", f'"{target_lower}"')
+        if status != "OK" or not data or not data[0]:
+            return "unknown", "No matching message found in IMAP"
 
-        start_id = max(1, total_msgs - lookback_msgs + 1)
-        for msg_id in range(total_msgs, start_id - 1, -1):
-            ok, msg_data = mail.fetch(str(msg_id).encode(), "(RFC822)")
+        msg_ids = data[0].split()
+        last_two = list(reversed(msg_ids[-2:]))
+        seen = []
+
+        for msg_id in last_two:
+            ok, msg_data = mail.fetch(msg_id, "(RFC822)")
             if ok != "OK" or not msg_data or not isinstance(msg_data[0], tuple):
                 continue
-
             msg = email_lib.message_from_bytes(msg_data[0][1])
-            recipients = " ".join(
-                filter(
-                    None,
-                    [
-                        msg.get("To", ""),
-                        msg.get("Delivered-To", ""),
-                        msg.get("X-Original-To", ""),
-                        msg.get("X-Forwarded-To", ""),
-                        msg.get("Cc", ""),
-                    ],
-                )
-            ).lower()
-            raw_text, raw_html = _extract_email_parts(msg)
-            combined = f"{raw_text}\n{raw_html}".lower()
-
-            if target_lower not in recipients and target_lower not in combined:
-                continue
-
             sender = _extract_sender_addr(msg.get("From", ""))
+            seen.append(sender or "unknown")
             if sender in VALID_NETFLIX_SENDERS:
                 return "valid", f"Matched From: {sender}"
             if sender in INVALID_NETFLIX_SENDERS:
                 return "invalid", f"Matched From: {sender}"
-            return "unknown", f"Latest Netflix mail From: {sender or 'unknown'}"
 
-        return "unknown", "No matching message in recent INBOX window"
+        return "unknown", f"Last 2 messages From: {', '.join(seen) or 'unknown'}"
     finally:
         try:
             mail.logout()
@@ -955,10 +1048,15 @@ async def get_bnb_usd_price(client: httpx.AsyncClient) -> Decimal | None:
     return None
 
 
+# --- KEYBOARDS & HOME ---
+
 def home_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [styled_btn("Shop", callback_data="menu_shop", style="primary", emoji_key="emoji_shop")],
-        [styled_btn("Get Mail Code / HH", callback_data="menu_mail_lookup", style="primary", emoji_key="emoji_mail")],
+        [
+            styled_btn("Pay Later / Dues", callback_data="menu_paylater", style="primary", emoji_key="emoji_paylater"),
+            styled_btn("Get Mail Code", callback_data="menu_mail_lookup", style="primary", emoji_key="emoji_mail"),
+        ],
         [styled_btn("Report Account (Wiped/Hold)", callback_data="menu_report", style="danger", emoji_key="emoji_report")],
         [
             styled_btn("My Profile", callback_data="menu_profile", style="success", emoji_key="emoji_profile"),
@@ -980,14 +1078,15 @@ def build_home_text(user, balance: Decimal) -> str:
     tos_url = html.escape(TOS_URL, quote=True)
 
     return (
-        f"{em('emoji_shop')} <b>Welcome to the Account Shop</b>\n\n"
+        f"{em('emoji_fire')} <b>Welcome to the Account Shop</b>\n\n"
         f"{em('emoji_wave')} <b>Hey {name}</b>\n"
         "<i>Premium products. Fast delivery. Best prices.</i>\n\n"
         "<blockquote>"
-        f"{em('emoji_shop')} <b>Shop:</b> Netflix (Indo / Malay) &amp; Disney+\n"
+        f"{em('emoji_shop')} <b>Shop:</b> Netflix (Indo / Malay) &amp; {em('emoji_disney')} Disney+\n"
+        f"{em('emoji_paylater')} <b>Pay Later:</b> Get now, pay in {PAYLATER_DAYS} days via QRIS or Binance\n"
         f"{em('emoji_mail')} <b>Get Mail Code / HH:</b> sign-in, reset &amp; household codes\n"
         f"{em('emoji_report')} <b>Report Account:</b> request replacement if wiped/hold\n"
-        f"{em('emoji_deposit')} <b>Deposit:</b> add funds\n"
+        f"{em('emoji_deposit')} <b>Deposit:</b> add funds via BEP20 or QRIS\n"
         f"{em('emoji_profile')} <b>My Profile:</b> balance and orders"
         "</blockquote>\n\n"
         "<blockquote>"
@@ -1021,6 +1120,738 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
             )
     return ConversationHandler.END
 
+
+# --- BACKGROUND JOB: PAY LATER REMINDERS & AUTO-REVOKE ---
+
+async def check_paylater_dues(context: ContextTypes.DEFAULT_TYPE) -> None:
+    now = datetime.now(timezone.utc)
+
+    with psycopg.connect(DATABASE_URL) as conn:
+        with conn.cursor() as cur:
+            # 1) Revoke access for overdue unpaid orders
+            cur.execute(
+                """
+                SELECT p.id, p.telegram_id, p.account_id, p.amount_usd, a.email
+                FROM paylater_orders p
+                LEFT JOIN netflix_accounts a ON a.id = p.account_id
+                WHERE p.status = 'unpaid' AND p.due_at <= NOW()
+                """
+            )
+            overdue_rows = cur.fetchall()
+
+            for order_id, buyer_id, acc_id, amount_usd, acc_email in overdue_rows:
+                cur.execute(
+                    "UPDATE paylater_orders SET status = 'overdue_revoked' WHERE id = %s",
+                    (order_id,),
+                )
+                if acc_id:
+                    cur.execute(
+                        """
+                        UPDATE netflix_accounts
+                        SET access_expires_at = NOW()
+                        WHERE id = %s AND sold_to_telegram_id = %s
+                        """,
+                        (acc_id, buyer_id),
+                    )
+                conn.commit()
+
+                try:
+                    await context.bot.send_message(
+                        chat_id=buyer_id,
+                        text=(
+                            f"{em('emoji_cross')} <b>Access Removed — Pay Later Overdue</b>\n\n"
+                            f"Order <b>#{order_id}</b> (<code>${Decimal(str(amount_usd)):.2f} USD</code>) is past due.\n"
+                            f"{em('emoji_mail')} Account: <code>{html.escape(acc_email or 'N/A')}</code>\n\n"
+                            f"{em('emoji_lock')} <b>Access has been removed.</b> Pay your due below via QRIS or Binance to regain access."
+                        ),
+                        parse_mode="HTML",
+                        reply_markup=InlineKeyboardMarkup([
+                            [styled_btn("Pay to Regain Access", callback_data="menu_paylater", style="danger", emoji_key="emoji_paylater")]
+                        ]),
+                    )
+                except Exception:
+                    pass
+
+                try:
+                    await context.bot.send_message(
+                        chat_id=ADMIN_CHAT_ID,
+                        text=(
+                            f"{em('emoji_report')} <b>Pay Later Overdue (Access Removed)</b>\n"
+                            f"Order #{order_id} | Buyer: <code>{buyer_id}</code>\n"
+                            f"Account: <code>{html.escape(acc_email or 'N/A')}</code>\n"
+                            f"Due: <code>${Decimal(str(amount_usd)):.2f} USD</code>"
+                        ),
+                        parse_mode="HTML",
+                    )
+                except Exception:
+                    pass
+
+            # 2) Send 24h (stage 1) and 6h (stage 2) reminders
+            cur.execute(
+                """
+                SELECT p.id, p.telegram_id, p.amount_usd, p.due_at, p.reminder_stage, a.email
+                FROM paylater_orders p
+                LEFT JOIN netflix_accounts a ON a.id = p.account_id
+                WHERE p.status = 'unpaid' AND p.due_at > NOW()
+                """
+            )
+            upcoming_rows = cur.fetchall()
+
+            for order_id, buyer_id, amount_usd, due_at, stage, acc_email in upcoming_rows:
+                due_dt = due_at if due_at.tzinfo else due_at.replace(tzinfo=timezone.utc)
+                hours_left = (due_dt - now).total_seconds() / 3600
+
+                new_stage = None
+                label = ""
+                if hours_left <= 6 and stage < 2:
+                    new_stage = 2
+                    label = "Final Warning (Less than 6 hours left)"
+                elif hours_left <= 24 and stage < 1:
+                    new_stage = 1
+                    label = "Payment Reminder (Less than 24 hours left)"
+
+                if new_stage is None:
+                    continue
+
+                cur.execute(
+                    "UPDATE paylater_orders SET reminder_stage = %s WHERE id = %s",
+                    (new_stage, order_id),
+                )
+                conn.commit()
+
+                try:
+                    await context.bot.send_message(
+                        chat_id=buyer_id,
+                        text=(
+                            f"{em('emoji_paylater')} <b>{label}</b>\n\n"
+                            f"Order <b>#{order_id}</b> | Amount Due: <code>${Decimal(str(amount_usd)):.2f} USD</code>\n"
+                            f"{em('emoji_mail')} Account: <code>{html.escape(acc_email or 'N/A')}</code>\n"
+                            f"Due By: <b>{due_dt.strftime('%Y-%m-%d %H:%M UTC')}</b>\n\n"
+                            "Pay via <b>QRIS</b> or <b>Binance (BEP20)</b> before the deadline, "
+                            "or your access will be removed automatically."
+                        ),
+                        parse_mode="HTML",
+                        reply_markup=InlineKeyboardMarkup([
+                            [styled_btn("Pay Due Now", callback_data="menu_paylater", style="primary", emoji_key="emoji_deposit")]
+                        ]),
+                    )
+                except Exception:
+                    pass
+
+
+# --- PAY LATER MENU & CHECKOUT ---
+
+async def menu_paylater(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    await query.answer()
+    user = query.from_user
+    ensure_user(user)
+
+    with psycopg.connect(DATABASE_URL) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT p.id, p.product_name, p.amount_usd, p.due_at, p.status, a.email
+                FROM paylater_orders p
+                LEFT JOIN netflix_accounts a ON a.id = p.account_id
+                WHERE p.telegram_id = %s AND p.status IN ('unpaid', 'overdue_revoked', 'pending_review')
+                ORDER BY p.id DESC
+                LIMIT 1
+                """,
+                (user.id,),
+            )
+            active = cur.fetchone()
+
+    if active:
+        order_id, prod_name, amt, due_at, status, acc_email = active
+        due_dt = due_at if due_at.tzinfo else due_at.replace(tzinfo=timezone.utc)
+        status_label = {
+            "unpaid": f"{em('emoji_warn')} Unpaid",
+            "overdue_revoked": f"{em('emoji_cross')} Overdue (Access Removed)",
+            "pending_review": f"{em('emoji_ai')} Screenshot Under Review",
+        }.get(status, status)
+
+        text = (
+            f"{em('emoji_paylater')} <b>Your Active Pay Later Due</b>\n\n"
+            "<blockquote>"
+            f"• <b>Order:</b> #{order_id} ({html.escape(prod_name)})\n"
+            f"• <b>Account:</b> <code>{html.escape(acc_email or 'N/A')}</code>\n"
+            f"• <b>Amount Due:</b> <code>${Decimal(str(amt)):.2f} USD</code>\n"
+            f"• <b>Due By:</b> <b>{due_dt.strftime('%Y-%m-%d %H:%M UTC')}</b>\n"
+            f"• <b>Status:</b> {status_label}"
+            "</blockquote>\n\n"
+            "Choose a payment method below to settle your due (if access was removed, paying restores it immediately):"
+        )
+        kb = InlineKeyboardMarkup([
+            [
+                styled_btn("Avee QRIS", callback_data=f"pl_qris_{order_id}_avee", style="primary", emoji_key="emoji_qris"),
+                styled_btn("Orla QRIS", callback_data=f"pl_qris_{order_id}_orla", style="primary", emoji_key="emoji_qris"),
+            ],
+            [styled_btn("Binance (BEP20 Auto)", callback_data=f"pl_bep20_{order_id}", style="success", emoji_key="emoji_wallet")],
+            [styled_btn("Main Menu", callback_data="back_home", emoji_key="emoji_back")],
+        ])
+        await query.edit_message_text(text, parse_mode="HTML", reply_markup=kb)
+        return ConversationHandler.END
+
+    nf_price = get_account_price_usd()
+    dp_price = get_disney_price_usd()
+    text = (
+        f"{em('emoji_paylater')} <b>Pay Later — Buy Now, Pay in {PAYLATER_DAYS} Days</b>\n\n"
+        "<blockquote>"
+        f"• <b>Window:</b> {PAYLATER_DAYS} days to pay via <b>QRIS (Avee/Orla)</b> or <b>Binance (BEP20)</b>\n"
+        f"• <b>Reminders:</b> Automatic bot alerts at 24h &amp; 6h before due\n"
+        f"• <b>Policy:</b> If unpaid after {PAYLATER_DAYS} days, access is automatically removed until paid"
+        "</blockquote>\n\n"
+        "Select a product to get on Pay Later:"
+    )
+    kb = InlineKeyboardMarkup([
+        [
+            styled_btn(f"🇮🇩 Netflix Indo (${nf_price:.2f})", callback_data="pl_buy_netflix_indo", style="primary", emoji_key="emoji_netflix"),
+            styled_btn(f"🇲🇾 Netflix Malay (${nf_price:.2f})", callback_data="pl_buy_netflix_malay", style="primary", emoji_key="emoji_netflix"),
+        ],
+        [styled_btn(f"Disney+ (${dp_price:.2f})", callback_data="pl_buy_disney", style="primary", emoji_key="emoji_disney")],
+        [styled_btn("Main Menu", callback_data="back_home", emoji_key="emoji_back")],
+    ])
+    await query.edit_message_text(text, parse_mode="HTML", reply_markup=kb)
+    return ConversationHandler.END
+
+
+async def handle_paylater_buy(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+    user = query.from_user
+    ensure_user(user)
+
+    with psycopg.connect(DATABASE_URL) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id FROM paylater_orders
+                WHERE telegram_id = %s AND status IN ('unpaid', 'overdue_revoked', 'pending_review')
+                LIMIT 1
+                """,
+                (user.id,),
+            )
+            if cur.fetchone():
+                await query.edit_message_text(
+                    f"{em('emoji_warn')} You already have an active Pay Later due. Please pay it first.",
+                    parse_mode="HTML",
+                    reply_markup=InlineKeyboardMarkup([
+                        [styled_btn("View My Due", callback_data="menu_paylater", style="primary", emoji_key="emoji_paylater")]
+                    ]),
+                )
+                return
+
+    if query.data == "pl_buy_disney":
+        service, country = "disney", "global"
+        price = get_disney_price_usd()
+        product_name = "Disney+ Monthly (Pay Later)"
+    elif query.data == "pl_buy_netflix_malay":
+        service, country = "netflix", "malay"
+        price = get_account_price_usd()
+        product_name = "Netflix Monthly MALAY (Pay Later)"
+    else:
+        service, country = "netflix", "indo"
+        price = get_account_price_usd()
+        product_name = "Netflix Monthly INDO (Pay Later)"
+
+    status_msg = await query.edit_message_text(
+        f"{em('emoji_refresh')} Preparing your <b>Pay Later</b> {service_label(service)} account...",
+        parse_mode="HTML",
+    )
+
+    assigned = None
+    if service == "disney":
+        with psycopg.connect(DATABASE_URL) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, email FROM netflix_accounts
+                    WHERE status = 'available' AND service = 'disney' AND stock_type = 'new'
+                    ORDER BY id ASC
+                    FOR UPDATE SKIP LOCKED
+                    LIMIT 1
+                    """
+                )
+                row = cur.fetchone()
+                if row:
+                    acc_id, acc_email = row
+                    cur.execute(
+                        """
+                        UPDATE netflix_accounts
+                        SET status = 'sold',
+                            sold_to_telegram_id = %s,
+                            sold_at = NOW(),
+                            access_expires_at = NOW() + (%s || ' days')::INTERVAL,
+                            last_checked_at = NOW(),
+                            last_error = NULL
+                        WHERE id = %s
+                        """,
+                        (user.id, str(PAYLATER_DAYS), acc_id),
+                    )
+                    cur.execute(
+                        """
+                        INSERT INTO paylater_orders (telegram_id, product_name, service, country, account_id, amount_usd, due_at)
+                        VALUES (%s, %s, %s, %s, %s, %s, NOW() + (%s || ' days')::INTERVAL)
+                        RETURNING id, due_at
+                        """,
+                        (user.id, product_name, service, country, acc_id, price, str(PAYLATER_DAYS)),
+                    )
+                    pl_id, due_at = cur.fetchone()
+                    conn.commit()
+                    assigned = {"id": acc_id, "email": acc_email, "password": "", "pl_id": pl_id, "due_at": due_at}
+    else:
+        while True:
+            with psycopg.connect(DATABASE_URL) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT id, email, password FROM netflix_accounts
+                        WHERE status = 'available' AND service = 'netflix' AND stock_type = 'new' AND country = %s
+                        ORDER BY id ASC
+                        FOR UPDATE SKIP LOCKED
+                        LIMIT 1
+                        """,
+                        (country,),
+                    )
+                    row = cur.fetchone()
+                    if not row:
+                        break
+                    acc_id, acc_email, acc_pwd = row
+                    cur.execute(
+                        "UPDATE netflix_accounts SET status = 'checking', last_checked_at = NOW() WHERE id = %s",
+                        (acc_id,),
+                    )
+                conn.commit()
+
+            try:
+                is_ok, reason = await asyncio.wait_for(check_netflix_credentials(acc_email, acc_pwd), timeout=35.0)
+            except Exception as exc:
+                is_ok, reason = False, f"Validation error: {exc}"
+
+            with psycopg.connect(DATABASE_URL) as conn:
+                with conn.cursor() as cur:
+                    if is_ok:
+                        cur.execute(
+                            """
+                            UPDATE netflix_accounts
+                            SET status = 'sold',
+                                sold_to_telegram_id = %s,
+                                sold_at = NOW(),
+                                access_expires_at = NOW() + (%s || ' days')::INTERVAL,
+                                last_checked_at = NOW(),
+                                last_error = NULL
+                            WHERE id = %s
+                            """,
+                            (user.id, str(PAYLATER_DAYS), acc_id),
+                        )
+                        cur.execute(
+                            """
+                            INSERT INTO paylater_orders (telegram_id, product_name, service, country, account_id, amount_usd, due_at)
+                            VALUES (%s, %s, %s, %s, %s, %s, NOW() + (%s || ' days')::INTERVAL)
+                            RETURNING id, due_at
+                            """,
+                            (user.id, product_name, service, country, acc_id, price, str(PAYLATER_DAYS)),
+                        )
+                        pl_id, due_at = cur.fetchone()
+                        conn.commit()
+                        clean_pwd = (acc_pwd or "").split("|", 1)[0].strip()
+                        assigned = {"id": acc_id, "email": acc_email, "password": clean_pwd, "pl_id": pl_id, "due_at": due_at}
+                        break
+                    else:
+                        cur.execute(
+                            "UPDATE netflix_accounts SET status = 'invalid', last_error = %s, last_checked_at = NOW() WHERE id = %s",
+                            (reason[:500], acc_id),
+                        )
+                        conn.commit()
+
+    if not assigned:
+        await status_msg.edit_text(
+            f"{em('emoji_warn')} No valid <b>{service_label(service)} ({country_label(country)})</b> stock available right now.",
+            parse_mode="HTML",
+            reply_markup=back_home_keyboard(),
+        )
+        return
+
+    due_str = assigned["due_at"].strftime("%Y-%m-%d %H:%M UTC")
+    pwd_line = (
+        f"{em('emoji_key')} Password: <code>{html.escape(assigned['password'])}</code>\n"
+        if assigned["password"]
+        else f"{em('emoji_key')} Login / Reset: <i>Use email + code/reset link below</i>\n"
+    )
+    await status_msg.edit_text(
+        f"{em('emoji_paylater')} <b>Pay Later Order #{assigned['pl_id']} Delivered!</b>\n\n"
+        f"{em('emoji_globe')} Product: <b>{html.escape(product_name)}</b>\n"
+        f"{em('emoji_mail')} Email: <code>{html.escape(assigned['email'])}</code>\n"
+        f"{pwd_line}"
+        f"{em('emoji_deposit')} Amount Due: <code>${price:.2f} USD</code>\n"
+        f"{em('emoji_warn')} Due By: <b>{due_str}</b> ({PAYLATER_DAYS} days)\n\n"
+        "<i>Pay via QRIS or Binance before the due date to extend mail access to 30 days. Unpaid orders lose access automatically.</i>",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([
+            [styled_btn("Get Code / HH / Reset", callback_data=f"get_code_{assigned['id']}", style="primary", emoji_key="emoji_lock")],
+            [styled_btn("Pay Due Now", callback_data="menu_paylater", style="success", emoji_key="emoji_paylater")],
+            [styled_btn("Main Menu", callback_data="back_home", emoji_key="emoji_back")],
+        ]),
+    )
+    await context.bot.send_message(
+        chat_id=ADMIN_CHAT_ID,
+        text=(
+            f"{em('emoji_paylater')} <b>New Pay Later Order #{assigned['pl_id']}</b>\n"
+            f"User: <code>{user.id}</code> (@{html.escape(user.username or 'N/A')})\n"
+            f"Account: <code>{html.escape(assigned['email'])}</code>\n"
+            f"Due: <code>${price:.2f} USD</code> by <b>{due_str}</b>"
+        ),
+        parse_mode="HTML",
+    )
+
+
+async def handle_paylater_qris_pick(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    await query.answer()
+    parts = query.data.split("_")
+    order_id = int(parts[2])
+    which = parts[3]  # avee or orla
+
+    context.user_data["qris_mode"] = "paylater"
+    context.user_data["qris_order_id"] = order_id
+    context.user_data["qris_merchant"] = which
+
+    file_id = get_setting(f"qris_{which}_file_id", "").strip()
+    caption = (
+        f"{em('emoji_qris')} <b>Pay Later #{order_id} — {which.upper()} QRIS</b>\n\n"
+        "1. Scan the QRIS code and complete your payment.\n"
+        f"2. Send the <b>payment screenshot (photo)</b> right here.\n"
+        f"{em('emoji_ai')} Our AI will verify your screenshot and notify admin."
+    )
+    kb = InlineKeyboardMarkup([
+        [styled_btn("Cancel", callback_data="menu_paylater", style="danger", emoji_key="emoji_cross")]
+    ])
+
+    if file_id:
+        await query.message.reply_photo(photo=file_id, caption=caption, parse_mode="HTML", reply_markup=kb)
+    elif QRIS_IMAGE_URL:
+        await query.message.reply_photo(photo=QRIS_IMAGE_URL, caption=caption, parse_mode="HTML", reply_markup=kb)
+    else:
+        await query.edit_message_text(
+            caption + "\n\n<i>(Admin hasn't uploaded this QRIS photo yet via /setqris.)</i>",
+            parse_mode="HTML",
+            reply_markup=kb,
+        )
+    return WAITING_QRIS_SS
+
+
+async def handle_paylater_bep20_pick(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    await query.answer()
+    order_id = int(query.data.split("_")[2])
+    context.user_data["pl_bep20_order_id"] = order_id
+
+    await query.edit_message_text(
+        f"{em('emoji_wallet')} <b>Pay Later #{order_id} — Binance (BEP20)</b>\n\n"
+        "Send <b>USDT / USDC / BNB (BEP20)</b> to:\n"
+        f"<code>{BEP20_WALLET}</code>\n\n"
+        f"{em('emoji_warn')} Use <b>BNB Smart Chain (BEP20)</b> only.\n"
+        "Paste your <b>Transaction Hash (<code>0x...</code>)</b> here to settle automatically:",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([
+            [styled_btn("Cancel", callback_data="menu_paylater", style="danger", emoji_key="emoji_cross")]
+        ]),
+    )
+    return WAITING_PAYLATER_TX
+
+
+async def receive_paylater_tx(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    tx_hash = update.message.text.strip()
+    order_id = context.user_data.get("pl_bep20_order_id")
+    if not order_id:
+        await update.message.reply_text("Session expired. Tap Pay Later again.", reply_markup=home_keyboard())
+        return ConversationHandler.END
+
+    if not re.fullmatch(r"0x[a-fA-F0-9]{64}", tx_hash):
+        await update.message.reply_text(
+            f"{em('emoji_warn')} Invalid hash format. Send a 66-character <code>0x...</code> hash or /cancel.",
+            parse_mode="HTML",
+        )
+        return WAITING_PAYLATER_TX
+
+    normalized_hash = tx_hash.lower()
+    user = update.effective_user
+
+    with psycopg.connect(DATABASE_URL) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM deposits WHERE tx_ref = %s", (normalized_hash,))
+            if cur.fetchone():
+                await update.message.reply_text(f"{em('emoji_cross')} This transaction hash was already used.", parse_mode="HTML")
+                return ConversationHandler.END
+            cur.execute(
+                "SELECT amount_usd, account_id FROM paylater_orders WHERE id = %s AND telegram_id = %s",
+                (order_id, user.id),
+            )
+            row = cur.fetchone()
+            if not row:
+                await update.message.reply_text(f"{em('emoji_cross')} Pay Later order not found.", parse_mode="HTML")
+                return ConversationHandler.END
+            due_usd, acc_id = Decimal(str(row[0])), row[1]
+
+    checking = await update.message.reply_text(
+        f"{em('emoji_refresh')} Verifying BEP20 payment on BNB Smart Chain...",
+        parse_mode="HTML",
+    )
+    ok, label, usd_amount = await inspect_bep20_deposit(normalized_hash)
+    if not ok or usd_amount < due_usd:
+        await checking.edit_text(
+            f"{em('emoji_warn')} Payment not sufficient or not found.\n"
+            f"Expected: <code>${due_usd:.2f} USD</code> | Found: <b>{html.escape(label)}</b>\n"
+            "Send another hash or /cancel.",
+            parse_mode="HTML",
+        )
+        return WAITING_PAYLATER_TX
+
+    with psycopg.connect(DATABASE_URL) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO deposits (telegram_id, method, tx_ref, amount_usd) VALUES (%s, 'bep20_paylater', %s, %s)",
+                (user.id, normalized_hash, usd_amount),
+            )
+            cur.execute(
+                """
+                UPDATE paylater_orders
+                SET status = 'paid', payment_method = 'binance_bep20', payment_proof = %s, paid_at = NOW()
+                WHERE id = %s
+                """,
+                (normalized_hash, order_id),
+            )
+            if acc_id:
+                cur.execute(
+                    """
+                    UPDATE netflix_accounts
+                    SET access_expires_at = GREATEST(COALESCE(access_expires_at, NOW()), NOW()) + INTERVAL '30 days'
+                    WHERE id = %s
+                    """,
+                    (acc_id,),
+                )
+        conn.commit()
+
+    context.user_data.pop("pl_bep20_order_id", None)
+    await checking.edit_text(
+        f"{em('emoji_check')} <b>Pay Later #{order_id} Settled!</b>\n\n"
+        f"• <b>Received:</b> {html.escape(label)}\n"
+        f"• <b>Mail Access:</b> Restored &amp; extended to <b>30 days</b>!",
+        parse_mode="HTML",
+        reply_markup=back_home_keyboard(),
+    )
+    await context.bot.send_message(
+        chat_id=ADMIN_CHAT_ID,
+        text=(
+            f"{em('emoji_check')} <b>Pay Later #{order_id} Paid via Binance (BEP20)</b>\n"
+            f"User: <code>{user.id}</code> (@{html.escape(user.username or 'N/A')})\n"
+            f"Amount: {html.escape(label)}"
+        ),
+        parse_mode="HTML",
+    )
+    return ConversationHandler.END
+
+
+async def receive_qris_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    user = update.effective_user
+    if not update.message.photo:
+        await update.message.reply_text(
+            f"{em('emoji_warn')} Please send a <b>payment screenshot (photo)</b>, or /cancel.",
+            parse_mode="HTML",
+        )
+        return WAITING_QRIS_SS
+
+    mode = context.user_data.get("qris_mode", "deposit")
+    merchant = context.user_data.get("qris_merchant", "avee")
+    order_id = context.user_data.get("qris_order_id")
+    photo_file_id = update.message.photo[-1].file_id
+
+    checking = await update.message.reply_text(
+        f"{em('emoji_ai')} Analyzing your <b>{merchant.upper()} QRIS</b> screenshot with AI...",
+        parse_mode="HTML",
+    )
+
+    tg_file = await context.bot.get_file(photo_file_id)
+    img_bytes = bytes(await tg_file.download_as_bytearray())
+
+    expected_usd = None
+    if mode == "paylater" and order_id:
+        with psycopg.connect(DATABASE_URL) as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT amount_usd FROM paylater_orders WHERE id = %s", (order_id,))
+                r = cur.fetchone()
+                if r:
+                    expected_usd = Decimal(str(r[0]))
+
+    ai_res = await validate_qris_screenshot_ai(img_bytes, merchant, expected_usd)
+    ai_valid = bool(ai_res.get("valid"))
+    ai_conf = str(ai_res.get("confidence", "low")).upper()
+    ai_merchant = str(ai_res.get("merchant", "unknown"))
+    ai_amount = str(ai_res.get("amount_idr", "unknown"))
+    ai_reason = str(ai_res.get("reason", "N/A"))
+    verdict_badge = f"{em('emoji_check')} VALID" if ai_valid else f"{em('emoji_cross')} SUSPICIOUS / INVALID"
+
+    if mode == "paylater" and order_id:
+        with psycopg.connect(DATABASE_URL) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE paylater_orders
+                    SET status = 'pending_review',
+                        payment_method = %s,
+                        payment_proof = %s,
+                        ai_verdict = %s
+                    WHERE id = %s
+                    """,
+                    (f"qris_{merchant}", photo_file_id, json.dumps(ai_res), order_id),
+                )
+            conn.commit()
+
+        admin_caption = (
+            f"{em('emoji_qris')} <b>Pay Later #{order_id} — {merchant.upper()} QRIS Proof</b>\n"
+            f"User: {html.escape(user.full_name)} (@{html.escape(user.username or 'N/A')}, ID: <code>{user.id}</code>)\n"
+            f"Due: <code>${expected_usd:.2f} USD</code>\n\n"
+            f"{em('emoji_ai')} <b>AI Verdict:</b> {verdict_badge} ({html.escape(ai_conf)})\n"
+            f"• Merchant: <code>{html.escape(ai_merchant)}</code>\n"
+            f"• Amount: <code>{html.escape(ai_amount)}</code>\n"
+            f"• Reason: <i>{html.escape(ai_reason)}</i>"
+        )
+        admin_kb = InlineKeyboardMarkup([
+            [
+                styled_btn("Approve & Restore", callback_data=f"pl_approve_{order_id}", style="success", emoji_key="emoji_check"),
+                styled_btn("Reject", callback_data=f"pl_reject_{order_id}", style="danger", emoji_key="emoji_cross"),
+            ]
+        ])
+        await context.bot.send_photo(
+            chat_id=ADMIN_CHAT_ID,
+            photo=photo_file_id,
+            caption=admin_caption,
+            parse_mode="HTML",
+            reply_markup=admin_kb,
+        )
+        await checking.edit_text(
+            f"{em('emoji_ai')} <b>AI Check Complete</b>\n"
+            f"Result: {verdict_badge}\n"
+            f"Reason: <i>{html.escape(ai_reason)}</i>\n\n"
+            "Your screenshot has been sent to Admin for final approval.",
+            parse_mode="HTML",
+            reply_markup=back_home_keyboard(),
+        )
+    else:
+        admin_caption = (
+            f"{em('emoji_qris')} <b>QRIS Deposit Proof ({merchant.upper()})</b>\n"
+            f"User: {html.escape(user.full_name)} (@{html.escape(user.username or 'N/A')}, ID: <code>{user.id}</code>)\n"
+            f"Credit command: <code>/addbalance {user.id} 5.00</code>\n\n"
+            f"{em('emoji_ai')} <b>AI Verdict:</b> {verdict_badge} ({html.escape(ai_conf)})\n"
+            f"• Merchant: <code>{html.escape(ai_merchant)}</code>\n"
+            f"• Amount: <code>{html.escape(ai_amount)}</code>\n"
+            f"• Reason: <i>{html.escape(ai_reason)}</i>"
+        )
+        await context.bot.send_photo(
+            chat_id=ADMIN_CHAT_ID,
+            photo=photo_file_id,
+            caption=admin_caption,
+            parse_mode="HTML",
+        )
+        await checking.edit_text(
+            f"{em('emoji_ai')} <b>AI Check Complete</b>\n"
+            f"Result: {verdict_badge}\n"
+            f"Reason: <i>{html.escape(ai_reason)}</i>\n\n"
+            "Admin has been notified and will credit your wallet shortly.",
+            parse_mode="HTML",
+            reply_markup=back_home_keyboard(),
+        )
+
+    context.user_data.pop("qris_mode", None)
+    context.user_data.pop("qris_order_id", None)
+    context.user_data.pop("qris_merchant", None)
+    return ConversationHandler.END
+
+
+async def handle_paylater_admin_decision(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not is_assistant_or_admin(query.from_user):
+        await query.answer("Unauthorized.", show_alert=True)
+        return
+    await query.answer()
+
+    parts = query.data.split("_")
+    action = parts[1]  # approve or reject
+    order_id = int(parts[2])
+
+    with psycopg.connect(DATABASE_URL) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT telegram_id, account_id, amount_usd FROM paylater_orders WHERE id = %s",
+                (order_id,),
+            )
+            row = cur.fetchone()
+            if not row:
+                await query.message.reply_text("Pay Later order not found.")
+                return
+            buyer_id, acc_id, amt = row
+
+            if action == "approve":
+                cur.execute(
+                    "UPDATE paylater_orders SET status = 'paid', paid_at = NOW() WHERE id = %s",
+                    (order_id,),
+                )
+                if acc_id:
+                    cur.execute(
+                        """
+                        UPDATE netflix_accounts
+                        SET access_expires_at = GREATEST(COALESCE(access_expires_at, NOW()), NOW()) + INTERVAL '30 days'
+                        WHERE id = %s
+                        """,
+                        (acc_id,),
+                    )
+            else:
+                cur.execute(
+                    "UPDATE paylater_orders SET status = 'unpaid' WHERE id = %s",
+                    (order_id,),
+                )
+        conn.commit()
+
+    if action == "approve":
+        try:
+            await query.edit_message_caption(
+                caption=f"{em('emoji_check')} <b>Pay Later #{order_id} APPROVED</b> (Buyer: <code>{buyer_id}</code>)",
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+        await context.bot.send_message(
+            chat_id=buyer_id,
+            text=(
+                f"{em('emoji_check')} <b>Pay Later #{order_id} Approved!</b>\n\n"
+                "Your QRIS payment was verified. Your account access has been restored &amp; extended to <b>30 days</b>!"
+            ),
+            parse_mode="HTML",
+            reply_markup=back_home_keyboard(),
+        )
+    else:
+        try:
+            await query.edit_message_caption(
+                caption=f"{em('emoji_cross')} <b>Pay Later #{order_id} REJECTED</b> (Buyer: <code>{buyer_id}</code>)",
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+        await context.bot.send_message(
+            chat_id=buyer_id,
+            text=(
+                f"{em('emoji_cross')} <b>Pay Later #{order_id} Screenshot Rejected</b>\n\n"
+                "Your QRIS screenshot could not be verified. Please send a valid receipt or pay via Binance (BEP20)."
+            ),
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([
+                [styled_btn("Try Paying Again", callback_data="menu_paylater", style="primary", emoji_key="emoji_paylater")]
+            ]),
+        )
+
+
+# --- REPORT & REPLACEMENT ---
 
 async def menu_report(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     query = update.callback_query
@@ -1365,7 +2196,7 @@ async def handle_rep_country_select(update: Update, context: ContextTypes.DEFAUL
                         (country, acc_id, req_id),
                     )
                     conn.commit()
-                    clean_pwd = password.split("|", 1)[0].strip()
+                    clean_pwd = (password or "").split("|", 1)[0].strip()
                     assigned = {"id": acc_id, "email": email, "password": clean_pwd}
                     break
                 else:
@@ -1380,11 +2211,16 @@ async def handle_rep_country_select(update: Update, context: ContextTypes.DEFAUL
                     conn.commit()
 
     if assigned:
+        pwd_line = (
+            f"{em('emoji_key')} Password: <code>{html.escape(assigned['password'])}</code>\n"
+            if assigned["password"]
+            else f"{em('emoji_key')} Login / Reset: <i>Use email + code/reset link below</i>\n"
+        )
         await status_msg.edit_text(
             f"{em('emoji_check')} <b>Replacement Account Delivered!</b>\n\n"
             f"{em('emoji_globe')} Country: <b>{country_label(country)}</b>\n"
             f"{em('emoji_mail')} Email: <code>{html.escape(assigned['email'])}</code>\n"
-            f"{em('emoji_key')} Password: <code>{html.escape(assigned['password'])}</code>\n"
+            f"{pwd_line}"
             f"{em('emoji_lock')} Mail Access: <b>30 Days</b> (Sign-In, Verification, HH &amp; Reset)\n\n"
             "<i>Tap below anytime to fetch codes/links for this replacement account.</i>",
             parse_mode="HTML",
@@ -1425,6 +2261,8 @@ async def handle_rep_country_select(update: Update, context: ContextTypes.DEFAUL
                 pass
 
 
+# --- MAIL ACCESS ---
+
 async def menu_mail_lookup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     query = update.callback_query
     await query.answer()
@@ -1460,12 +2298,15 @@ async def _run_mail_check_and_notify(
         exp_dt = expires_at if expires_at.tzinfo else expires_at.replace(tzinfo=timezone.utc)
         if exp_dt < now:
             await reply_target.reply_text(
-                f"{em('emoji_cross')} <b>Email Access Expired</b>\n\n"
-                f"Your 30-day mail access for <code>{html.escape(acc_email)}</code> expired on "
+                f"{em('emoji_cross')} <b>Email Access Removed / Expired</b>\n\n"
+                f"Your mail access for <code>{html.escape(acc_email)}</code> expired on "
                 f"<b>{exp_dt.strftime('%Y-%m-%d')}</b>.\n"
-                f"Contact <b>@{html.escape(ADMIN_USERNAME)}</b> to renew your account &amp; mail access.",
+                f"If this is a Pay Later account, settle your due to regain access immediately, or contact <b>@{html.escape(ADMIN_USERNAME)}</b>.",
                 parse_mode="HTML",
-                reply_markup=back_home_keyboard(),
+                reply_markup=InlineKeyboardMarkup([
+                    [styled_btn("Pay Later / Dues", callback_data="menu_paylater", style="danger", emoji_key="emoji_paylater")],
+                    [styled_btn("Main Menu", callback_data="back_home", emoji_key="emoji_back")],
+                ]),
             )
             return
 
@@ -1590,6 +2431,8 @@ async def handle_get_code(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     )
 
 
+# --- PROFILE, ORDERS, SUPPORT, SHOP ---
+
 async def menu_profile(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     await query.answer()
@@ -1610,6 +2453,7 @@ async def menu_profile(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     )
     keyboard = InlineKeyboardMarkup([
         [styled_btn("My Orders & Mail Access", callback_data="menu_orders", style="primary", emoji_key="emoji_box")],
+        [styled_btn("Pay Later / Dues", callback_data="menu_paylater", style="primary", emoji_key="emoji_paylater")],
         [styled_btn("Deposit Funds", callback_data="menu_deposit", style="success", emoji_key="emoji_deposit")],
         [styled_btn("Back to Menu", callback_data="back_home", emoji_key="emoji_back")],
     ])
@@ -1691,7 +2535,7 @@ async def menu_support(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
     text = (
         f"{em('emoji_support')} <b>Customer Support</b>\n\n"
-        "Need help with a deposit, order, renewal, or account issue?\n"
+        "Need help with a deposit, order, Pay Later due, or account issue?\n"
         f"Contact our admin directly: <b>@{html.escape(ADMIN_USERNAME)}</b>"
     )
     keyboard = InlineKeyboardMarkup([
@@ -1733,14 +2577,14 @@ async def menu_shop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"• <b>🇲🇾 Malaysia Stock:</b> <code>{malay_stock}</code>\n"
         "• <b>Includes:</b> 30-day Mail Access (Sign-In, HH, Reset)"
         "</blockquote>\n\n"
-        "✨ <b>Disney+ (Email + OTP / Reset)</b>\n"
+        f"{em('emoji_disney')} <b>Disney+ (Email + OTP / Reset)</b>\n"
         "<blockquote>"
         f"• <b>Price:</b> <code>${dp_price:.2f} USD</code>\n"
         f"• <b>Stock:</b> <code>{disney_stock}</code>\n"
         "• <b>Includes:</b> 30-day Mail Access (login &amp; reset code via bot)"
         "</blockquote>\n\n"
-        f"• <b>Your Wallet:</b> <code>${balance:.2f} USD</code>\n\n"
-        "Choose a product below to buy:"
+        f"{em('emoji_wallet')} <b>Your Wallet:</b> <code>${balance:.2f} USD</code>\n\n"
+        "Choose a product below to buy (or use Pay Later):"
     )
     keyboard = InlineKeyboardMarkup([
         [
@@ -1748,13 +2592,18 @@ async def menu_shop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             styled_btn(f"🇲🇾 Buy Malay (${nf_price:.2f})", callback_data="buy_netflix_malay", style="primary", emoji_key="emoji_netflix"),
         ],
         [
-            styled_btn(f"✨ Buy Disney+ (${dp_price:.2f})", callback_data="buy_disney", style="primary"),
+            styled_btn(f"Buy Disney+ (${dp_price:.2f})", callback_data="buy_disney", style="primary", emoji_key="emoji_disney"),
         ],
-        [styled_btn("Deposit via BEP20", callback_data="deposit_bep20", style="success", emoji_key="emoji_deposit")],
+        [
+            styled_btn(f"Pay Later ({PAYLATER_DAYS} Days)", callback_data="menu_paylater", style="success", emoji_key="emoji_paylater"),
+            styled_btn("Deposit", callback_data="menu_deposit", style="success", emoji_key="emoji_deposit"),
+        ],
         [styled_btn("Back to Menu", callback_data="back_home", emoji_key="emoji_back")],
     ])
     await query.edit_message_text(text, parse_mode="HTML", reply_markup=keyboard)
 
+
+# --- DEPOSITS (BEP20 & QRIS WITH AI CHECK) ---
 
 async def menu_deposit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     query = update.callback_query
@@ -1763,13 +2612,14 @@ async def menu_deposit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
 
     text = (
         f"{em('emoji_deposit')} <b>Deposit to Wallet</b>\n\n"
-        f"Current Balance: <b>${balance:.2f} USD</b>\n\n"
+        f"{em('emoji_wallet')} Current Balance: <b>${balance:.2f} USD</b>\n\n"
         "Choose a deposit method:"
     )
     keyboard = InlineKeyboardMarkup([
+        [styled_btn("BEP20 (Auto Tx)", callback_data="deposit_bep20", style="primary", emoji_key="emoji_wallet")],
         [
-            styled_btn("BEP20 (Auto Tx)", callback_data="deposit_bep20", style="primary", emoji_key="emoji_wallet"),
-            styled_btn("🇮🇩 QRIS", callback_data="deposit_qris", style="success"),
+            styled_btn("Avee QRIS", callback_data="deposit_qris_avee", style="success", emoji_key="emoji_qris"),
+            styled_btn("Orla QRIS", callback_data="deposit_qris_orla", style="success", emoji_key="emoji_qris"),
         ],
         [styled_btn("Back to Menu", callback_data="back_home", emoji_key="emoji_back")],
     ])
@@ -1777,40 +2627,37 @@ async def menu_deposit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
     return ConversationHandler.END
 
 
-async def deposit_qris(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+async def deposit_qris_pick(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     query = update.callback_query
     await query.answer()
+    which = "orla" if query.data.endswith("_orla") else "avee"
 
+    context.user_data["qris_mode"] = "deposit"
+    context.user_data["qris_merchant"] = which
+    context.user_data.pop("qris_order_id", None)
+
+    file_id = get_setting(f"qris_{which}_file_id", "").strip()
     caption = (
-        "🇮🇩 <b>QRIS Deposit</b>\n\n"
+        f"{em('emoji_qris')} <b>{which.upper()} QRIS Deposit</b>\n\n"
         "1. Scan the QRIS code and pay your desired amount.\n"
-        "2. Tap below to notify admin so your wallet balance can be credited."
+        f"2. Send the <b>payment screenshot (photo)</b> right here.\n"
+        f"{em('emoji_ai')} AI will verify your receipt and alert Admin to credit your wallet."
     )
-    keyboard = InlineKeyboardMarkup([
-        [styled_btn("I Sent QRIS Payment", callback_data="qris_deposit_done", style="success", emoji_key="emoji_check")],
-        [styled_btn("Back", callback_data="menu_deposit", emoji_key="emoji_back")],
+    kb = InlineKeyboardMarkup([
+        [styled_btn("Cancel", callback_data="menu_deposit", style="danger", emoji_key="emoji_cross")]
     ])
-    if QRIS_IMAGE_URL:
-        await query.message.reply_photo(photo=QRIS_IMAGE_URL, caption=caption, parse_mode="HTML", reply_markup=keyboard)
+
+    if file_id:
+        await query.message.reply_photo(photo=file_id, caption=caption, parse_mode="HTML", reply_markup=kb)
+    elif QRIS_IMAGE_URL:
+        await query.message.reply_photo(photo=QRIS_IMAGE_URL, caption=caption, parse_mode="HTML", reply_markup=kb)
     else:
-        await query.edit_message_text(caption, parse_mode="HTML", reply_markup=keyboard)
-    return ConversationHandler.END
-
-
-async def qris_deposit_done(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    query = update.callback_query
-    await query.answer("Notified admin!")
-    user = query.from_user
-    await context.bot.send_message(
-        chat_id=ADMIN_CHAT_ID,
-        text=(
-            f"{em('emoji_deposit')} <b>QRIS Deposit Claim</b>\n"
-            f"User: {html.escape(user.full_name)} (@{html.escape(user.username or 'N/A')}, ID: <code>{user.id}</code>)\n"
-            f"Credit wallet with command: <code>/addbalance {user.id} 5.00</code>"
-        ),
-        parse_mode="HTML",
-    )
-    await query.message.reply_text(f"{em('emoji_check')} Admin notified! Your wallet balance will be updated shortly.", parse_mode="HTML")
+        await query.edit_message_text(
+            caption + "\n\n<i>(Admin hasn't uploaded this QRIS photo yet via /setqris.)</i>",
+            parse_mode="HTML",
+            reply_markup=kb,
+        )
+    return WAITING_QRIS_SS
 
 
 async def deposit_bep20(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -1974,6 +2821,8 @@ async def receive_deposit_tx(update: Update, context: ContextTypes.DEFAULT_TYPE)
     return ConversationHandler.END
 
 
+# --- DIRECT WALLET PURCHASES ---
+
 async def buy_disney(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     await query.answer()
@@ -2003,7 +2852,8 @@ async def buy_disney(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             f"Your Balance: <b>${bal:.2f} USD</b>",
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([
-                [styled_btn("Deposit via BEP20", callback_data="deposit_bep20", style="success", emoji_key="emoji_deposit")],
+                [styled_btn(f"Use Pay Later ({PAYLATER_DAYS}d)", callback_data="menu_paylater", style="primary", emoji_key="emoji_paylater")],
+                [styled_btn("Deposit Funds", callback_data="menu_deposit", style="success", emoji_key="emoji_deposit")],
                 [styled_btn("Back to Menu", callback_data="back_home", emoji_key="emoji_back")],
             ]),
         )
@@ -2056,7 +2906,7 @@ async def buy_disney(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
     if assigned_account:
         await query.edit_message_text(
-            "✨ <b>Disney+ Account Delivered!</b>\n\n"
+            f"{em('emoji_disney')} <b>Disney+ Account Delivered!</b>\n\n"
             f"{em('emoji_mail')} Email: <code>{html.escape(assigned_account['email'])}</code>\n"
             f"{em('emoji_key')} Login / Reset: <i>Use the email on Disney+, then tap below for your code or reset link.</i>\n"
             f"{em('emoji_lock')} Mail Access: <b>30 Days</b>\n\n"
@@ -2070,7 +2920,7 @@ async def buy_disney(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         await context.bot.send_message(
             chat_id=ADMIN_CHAT_ID,
             text=(
-                "✨ <b>Disney+ Sold</b>\n"
+                f"{em('emoji_disney')} <b>Disney+ Sold</b>\n"
                 f"User: <code>{user.id}</code> (@{html.escape(user.username or 'N/A')})\n"
                 f"Account: <code>{html.escape(assigned_account['email'])}</code>\n"
                 f"Paid: <code>${price:.2f} USD</code> (Wallet)"
@@ -2124,7 +2974,8 @@ async def buy_netflix_country(update: Update, context: ContextTypes.DEFAULT_TYPE
             f"Your Balance: <b>${bal:.2f} USD</b>",
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([
-                [styled_btn("Deposit via BEP20", callback_data="deposit_bep20", style="success", emoji_key="emoji_deposit")],
+                [styled_btn(f"Use Pay Later ({PAYLATER_DAYS}d)", callback_data="menu_paylater", style="primary", emoji_key="emoji_paylater")],
+                [styled_btn("Deposit Funds", callback_data="menu_deposit", style="success", emoji_key="emoji_deposit")],
                 [styled_btn("Back to Menu", callback_data="back_home", emoji_key="emoji_back")],
             ]),
         )
@@ -2262,6 +3113,57 @@ async def buy_netflix_country(update: Update, context: ContextTypes.DEFAULT_TYPE
         )
 
 
+# --- ADMIN: SET QRIS PHOTOS ---
+
+async def cmd_setqris_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    if not is_admin(update):
+        return ConversationHandler.END
+    await update.message.reply_text(
+        f"{em('emoji_qris')} <b>Set QRIS Photo</b>\n\nWhich QRIS do you want to upload/update?",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([
+            [
+                styled_btn("Avee QRIS", callback_data="setqris_avee", style="primary", emoji_key="emoji_qris"),
+                styled_btn("Orla QRIS", callback_data="setqris_orla", style="success", emoji_key="emoji_qris"),
+            ],
+            [styled_btn("Cancel", callback_data="back_home", style="danger", emoji_key="emoji_cross")],
+        ]),
+    )
+    return WAITING_QRIS_PHOTO
+
+
+async def handle_setqris_pick(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    await query.answer()
+    which = "orla" if query.data == "setqris_orla" else "avee"
+    context.user_data["setqris_target"] = which
+    await query.edit_message_text(
+        f"{em('emoji_qris')} Send the <b>{which.upper()} QRIS</b> photo now (or /cancel):",
+        parse_mode="HTML",
+    )
+    return WAITING_QRIS_PHOTO
+
+
+async def receive_qris_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    if not is_admin(update):
+        return ConversationHandler.END
+    which = context.user_data.get("setqris_target")
+    if not which or not update.message.photo:
+        await update.message.reply_text(f"{em('emoji_warn')} Please send a photo (not text), or /cancel.", parse_mode="HTML")
+        return WAITING_QRIS_PHOTO
+
+    file_id = update.message.photo[-1].file_id
+    set_setting(f"qris_{which}_file_id", file_id)
+    context.user_data.pop("setqris_target", None)
+    await update.message.reply_text(
+        f"{em('emoji_check')} Saved <b>{which.upper()} QRIS</b> photo!",
+        parse_mode="HTML",
+    )
+    return ConversationHandler.END
+
+
+# --- ADMIN: ADD STOCK ---
+
 async def cmd_addaccount_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     if not is_admin(update):
         return ConversationHandler.END
@@ -2274,7 +3176,7 @@ async def cmd_addaccount_start(update: Update, context: ContextTypes.DEFAULT_TYP
         reply_markup=InlineKeyboardMarkup([
             [
                 styled_btn("Netflix", callback_data="addsvc_netflix", style="primary", emoji_key="emoji_netflix"),
-                styled_btn("Disney+ (Email only)", callback_data="addsvc_disney", style="success"),
+                styled_btn("Disney+ (Email only)", callback_data="addsvc_disney", style="success", emoji_key="emoji_disney"),
             ],
             [styled_btn("Cancel", callback_data="back_home", style="danger", emoji_key="emoji_cross")],
         ]),
@@ -2294,7 +3196,7 @@ async def cmd_addbulk_start(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         reply_markup=InlineKeyboardMarkup([
             [
                 styled_btn("Netflix", callback_data="addsvc_netflix", style="primary", emoji_key="emoji_netflix"),
-                styled_btn("Disney+ (Email only)", callback_data="addsvc_disney", style="success"),
+                styled_btn("Disney+ (Email only)", callback_data="addsvc_disney", style="success", emoji_key="emoji_disney"),
             ],
             [styled_btn("Cancel", callback_data="back_home", style="danger", emoji_key="emoji_cross")],
         ]),
@@ -2323,14 +3225,14 @@ async def handle_add_service(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
         if mode == "single":
             await query.edit_message_text(
-                "✨ Adding to <b>DISNEY+ (Email Only)</b>\n\n"
+                f"{em('emoji_disney')} Adding to <b>DISNEY+ (Email Only)</b>\n\n"
                 "Send the email address (e.g. <code>user@example.com</code>), or /cancel:",
                 parse_mode="HTML",
             )
             return WAITING_SINGLE_ACCOUNT
 
         await query.edit_message_text(
-            "✨ Adding Bulk to <b>DISNEY+ (Email Only)</b>\n\n"
+            f"{em('emoji_disney')} Adding Bulk to <b>DISNEY+ (Email Only)</b>\n\n"
             "Paste one email per line (no password needed), or /cancel:",
             parse_mode="HTML",
         )
@@ -2457,6 +3359,8 @@ async def cmd_addbulk_receive(update: Update, context: ContextTypes.DEFAULT_TYPE
     return ConversationHandler.END
 
 
+# --- ADMIN: IMAP CHECK & PASSWORD RESET TOOLS ---
+
 async def cmd_checkimap(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_admin(update):
         return
@@ -2466,7 +3370,7 @@ async def cmd_checkimap(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     target_email = context.args[0].strip().lower()
     checking = await update.message.reply_text(
-        f"{em('emoji_refresh')} Checking latest Netflix email header for <code>{html.escape(target_email)}</code>...",
+        f"{em('emoji_refresh')} Checking last 2 Netflix emails for <code>{html.escape(target_email)}</code>...",
         parse_mode="HTML",
     )
     try:
@@ -2488,10 +3392,7 @@ async def cmd_resetpass(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not is_admin(update):
         return
     if not context.args:
-        await update.message.reply_text(
-            "Usage: <code>/resetpass email@domain.com:BR</code>",
-            parse_mode="HTML",
-        )
+        await update.message.reply_text("Usage: <code>/resetpass email@domain.com:BR</code>", parse_mode="HTML")
         return
 
     raw = context.args[0].strip()
@@ -2513,10 +3414,7 @@ async def cmd_resetpass(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     )
 
     try:
-        ok, msg = await asyncio.wait_for(
-            trigger_netflix_reset_sync(target_email, country_code),
-            timeout=60.0,
-        )
+        ok, msg = await asyncio.wait_for(trigger_netflix_reset_sync(target_email, country_code), timeout=60.0)
     except asyncio.TimeoutError:
         ok, msg = False, "Timed out after 60s (proxy slow or blocked)."
     except Exception as exc:
@@ -2624,10 +3522,7 @@ async def cmd_bulkchangepass_receive(update: Update, context: ContextTypes.DEFAU
 
     new_password = context.user_data.get("bulk_cp_password", "")
     if not new_password:
-        await update.message.reply_text(
-            f"{em('emoji_warn')} Session expired. Run /bulkchangepass again.",
-            parse_mode="HTML",
-        )
+        await update.message.reply_text(f"{em('emoji_warn')} Session expired. Run /bulkchangepass again.", parse_mode="HTML")
         return ConversationHandler.END
 
     jobs: list[tuple[str, str]] = []
@@ -2782,10 +3677,7 @@ async def cmd_bulkreset_receive(update: Update, context: ContextTypes.DEFAULT_TY
             pass
 
         try:
-            ok, msg = await asyncio.wait_for(
-                trigger_netflix_reset_sync(target_email, cc),
-                timeout=60.0,
-            )
+            ok, msg = await asyncio.wait_for(trigger_netflix_reset_sync(target_email, cc), timeout=60.0)
         except asyncio.TimeoutError:
             ok, msg = False, "Timed out after 60s"
         except Exception as exc:
@@ -2903,7 +3795,7 @@ async def cmd_setemojis(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             for i, k in enumerate(EMOJI_SETTING_KEYS, 1)
         )
         await update.message.reply_text(
-            "Send <code>/setemojis</code> with up to 20 Telegram Premium emojis in one message (or reply to a message with them).\n\n"
+            f"Send <code>/setemojis</code> with up to {len(EMOJI_SETTING_KEYS)} Telegram Premium emojis in one message (or reply to a message with them).\n\n"
             f"<b>Order:</b>\n{order_lines}",
             parse_mode="HTML",
         )
@@ -3052,14 +3944,18 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             ord_count, total_rev = cur.fetchone()
             cur.execute("SELECT COUNT(*) FROM replacement_requests WHERE status = 'pending'")
             pending_reps = cur.fetchone()[0]
+            cur.execute("SELECT COUNT(*) FROM paylater_orders WHERE status IN ('unpaid', 'overdue_revoked', 'pending_review')")
+            active_pl = cur.fetchone()[0]
     await update.message.reply_text(
         f"{em('emoji_box')} <b>Bot Statistics</b>\n\n"
         f"• <b>Total Users:</b> {user_count}\n"
         f"• <b>User Wallet Balances:</b> <code>${Decimal(str(total_wallet)):.2f}</code>\n"
         f"• <b>Total Deposits:</b> {dep_count} (<code>${Decimal(str(total_dep)):.2f}</code>)\n"
         f"• <b>Total Orders:</b> {ord_count} (<code>${Decimal(str(total_rev)):.2f}</code>)\n"
+        f"• <b>Active Pay Later Dues:</b> {active_pl}\n"
         f"• <b>Pending Replacements:</b> {pending_reps}\n"
-        f"• <b>IMAP Configured:</b> {em('emoji_check') + ' Yes' if (IMAP_EMAIL and IMAP_APP_PASSWORD) else em('emoji_cross') + ' No'}",
+        f"• <b>IMAP Configured:</b> {em('emoji_check') + ' Yes' if (IMAP_EMAIL and IMAP_APP_PASSWORD) else em('emoji_cross') + ' No'}\n"
+        f"• <b>AI Validator:</b> {em('emoji_check') + ' Ready' if GEMINI_API_KEY else em('emoji_cross') + ' No Key'}",
         parse_mode="HTML",
     )
 
@@ -3171,18 +4067,19 @@ async def cmd_adminhelp(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         f"{em('emoji_box')} <b>Admin Commands</b>\n\n"
         "• <code>/addaccount</code> — Add 1 account (Netflix email-only or Disney+)\n"
         "• <code>/addbulk</code> — Add multiple accounts (Netflix email-only or Disney+)\n"
-        "• <code>/checkimap email@domain.com</code> — Check latest Netflix From header in IMAP\n"
+        "• <code>/setqris</code> — Upload Avee &amp; Orla QRIS photos\n"
+        "• <code>/checkimap email@domain.com</code> — Check last 2 Netflix From headers in IMAP\n"
         "• <code>/resetpass email@domain.com:BR</code> — Send password reset via proxy\n"
         "• <code>/changepass email@domain.com:BR NewPass</code> — Change password using latest reset link\n"
         "• <code>/bulkchangepass</code> — Set one new password, then paste <code>email:CC</code> lines\n"
         "• <code>/bulkreset</code> — Paste multiple <code>email:CC</code> lines to reset one by one\n"
         "• <code>/stock</code> — View Netflix &amp; Disney+ stock\n"
         "• <code>/renew &lt;email&gt; [days]</code> — Extend buyer's mail access\n"
-        "• <code>/setemojis</code> + up to 20 Premium emojis — Save all custom icons\n"
+        f"• <code>/setemojis</code> + up to {len(EMOJI_SETTING_KEYS)} Premium emojis — Save all custom icons\n"
         "• <code>/setprice 5.00</code> — Set Netflix Monthly price\n"
         "• <code>/setdisneyprice 4.00</code> — Set Disney+ price\n"
         "• <code>/setchannel https://t.me/yourchannel</code> — Set Channel link\n"
-        "• <code>/stats</code> — View users, deposits, orders &amp; IMAP status\n"
+        "• <code>/stats</code> — View users, deposits, Pay Later dues &amp; AI/IMAP status\n"
         "• <code>/user &lt;user_id&gt;</code> — Inspect a specific user\n"
         "• <code>/broadcast &lt;text&gt;</code> — Message all users\n"
         "• <code>/errors</code> — View last_error for recent accounts\n"
@@ -3194,6 +4091,10 @@ async def cmd_adminhelp(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     context.user_data.pop("bulk_cp_password", None)
+    context.user_data.pop("setqris_target", None)
+    context.user_data.pop("qris_mode", None)
+    context.user_data.pop("qris_order_id", None)
+    context.user_data.pop("pl_bep20_order_id", None)
     await update.message.reply_text("Cancelled.", reply_markup=home_keyboard())
     return ConversationHandler.END
 
@@ -3206,12 +4107,16 @@ def main() -> None:
         entry_points=[
             CommandHandler("start", start),
             CallbackQueryHandler(bep20_confirm_ok, pattern="^bep20_confirm_ok$"),
+            CallbackQueryHandler(deposit_qris_pick, pattern=r"^deposit_qris_(avee|orla)$"),
+            CallbackQueryHandler(handle_paylater_qris_pick, pattern=r"^pl_qris_\d+_(avee|orla)$"),
+            CallbackQueryHandler(handle_paylater_bep20_pick, pattern=r"^pl_bep20_\d+$"),
             CallbackQueryHandler(menu_mail_lookup, pattern="^menu_mail_lookup$"),
             CallbackQueryHandler(report_pick_account, pattern=r"^report_pick_\d+$"),
             CommandHandler("addaccount", cmd_addaccount_start),
             CommandHandler("addbulk", cmd_addbulk_start),
             CommandHandler("bulkreset", cmd_bulkreset_start),
             CommandHandler("bulkchangepass", cmd_bulkchangepass_start),
+            CommandHandler("setqris", cmd_setqris_start),
         ],
         states={
             WAITING_DEPOSIT_TX: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_deposit_tx)],
@@ -3225,11 +4130,19 @@ def main() -> None:
             WAITING_BULK_RESET: [MessageHandler(filters.TEXT & ~filters.COMMAND, cmd_bulkreset_receive)],
             WAITING_BULK_CHANGEPASS_PW: [MessageHandler(filters.TEXT & ~filters.COMMAND, cmd_bulkchangepass_password)],
             WAITING_BULK_CHANGEPASS_LIST: [MessageHandler(filters.TEXT & ~filters.COMMAND, cmd_bulkchangepass_receive)],
+            WAITING_QRIS_PHOTO: [
+                CallbackQueryHandler(handle_setqris_pick, pattern=r"^setqris_(avee|orla)$"),
+                MessageHandler(filters.PHOTO | (filters.TEXT & ~filters.COMMAND), receive_qris_photo),
+            ],
+            WAITING_QRIS_SS: [MessageHandler(filters.PHOTO | (filters.TEXT & ~filters.COMMAND), receive_qris_screenshot)],
+            WAITING_PAYLATER_TX: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_paylater_tx)],
         },
         fallbacks=[
             CommandHandler("start", start),
             CommandHandler("cancel", cmd_cancel),
             CallbackQueryHandler(start, pattern="^back_home$"),
+            CallbackQueryHandler(menu_paylater, pattern="^menu_paylater$"),
+            CallbackQueryHandler(menu_deposit, pattern="^menu_deposit$"),
         ],
         allow_reentry=True,
     )
@@ -3253,6 +4166,9 @@ def main() -> None:
     app.add_handler(CommandHandler("admin", cmd_adminhelp))
 
     app.add_handler(CallbackQueryHandler(menu_shop, pattern="^menu_shop$"))
+    app.add_handler(CallbackQueryHandler(menu_paylater, pattern="^menu_paylater$"))
+    app.add_handler(CallbackQueryHandler(handle_paylater_buy, pattern=r"^pl_buy_(netflix_indo|netflix_malay|disney)$"))
+    app.add_handler(CallbackQueryHandler(handle_paylater_admin_decision, pattern=r"^pl_(approve|reject)_\d+$"))
     app.add_handler(CallbackQueryHandler(menu_profile, pattern="^menu_profile$"))
     app.add_handler(CallbackQueryHandler(menu_orders, pattern="^menu_orders$"))
     app.add_handler(CallbackQueryHandler(menu_report, pattern="^menu_report$"))
@@ -3262,11 +4178,12 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(menu_deposit, pattern="^menu_deposit$"))
     app.add_handler(CallbackQueryHandler(menu_support, pattern="^menu_support$"))
     app.add_handler(CallbackQueryHandler(deposit_bep20, pattern="^deposit_bep20$"))
-    app.add_handler(CallbackQueryHandler(deposit_qris, pattern="^deposit_qris$"))
-    app.add_handler(CallbackQueryHandler(qris_deposit_done, pattern="^qris_deposit_done$"))
     app.add_handler(CallbackQueryHandler(buy_netflix_country, pattern=r"^buy_netflix_(indo|malay)$"))
     app.add_handler(CallbackQueryHandler(buy_disney, pattern="^buy_disney$"))
     app.add_handler(CallbackQueryHandler(start, pattern="^back_home$"))
+
+    if app.job_queue:
+        app.job_queue.run_repeating(check_paylater_dues, interval=1800, first=30)
 
     print("Bot is running...")
     app.run_polling(drop_pending_updates=True)
