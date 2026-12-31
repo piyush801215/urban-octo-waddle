@@ -51,6 +51,14 @@ KNOWN_TOKENS = {
     "0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d": ("USDC", 18, True),
 }
 
+VALID_NETFLIX_SENDERS = {
+    "info@members.netflix.com",
+    "info@account.netflix.com",
+}
+INVALID_NETFLIX_SENDERS = {
+    "info@join.netflix.com",
+}
+
 (
     WAITING_DEPOSIT_TX,
     WAITING_BULK_ACCOUNTS,
@@ -348,8 +356,6 @@ def add_single_account(
     password = (password or "").strip()
     if "@" not in email:
         return False, f"Invalid email: <code>{html.escape(email)}</code>"
-    if service == "netflix" and not password:
-        return False, f"Invalid format: <code>{html.escape(email)}:{html.escape(password)}</code>"
     try:
         with psycopg.connect(DATABASE_URL) as conn:
             with conn.cursor() as cur:
@@ -425,6 +431,69 @@ def _html_to_clean_text(raw_html: str) -> str:
     cleaned = re.sub(r"<[^>]+>", " ", cleaned)
     cleaned = html.unescape(cleaned)
     return " ".join(cleaned.split())
+
+
+def _extract_sender_addr(from_header: str) -> str:
+    decoded = _decode_mime_header(from_header or "").lower()
+    match = re.search(r"<([^>]+)>", decoded)
+    return (match.group(1) if match else decoded).strip()
+
+
+def check_netflix_imap_status_sync(target_email: str, lookback_msgs: int = 50) -> tuple[str, str]:
+    """Return (status, detail) where status is 'valid', 'invalid', or 'unknown'."""
+    if not IMAP_EMAIL or not IMAP_APP_PASSWORD:
+        return "unknown", "IMAP not configured"
+
+    target_lower = target_email.strip().lower()
+    mail = imaplib.IMAP4_SSL(IMAP_HOST, 993)
+    try:
+        mail.login(IMAP_EMAIL, IMAP_APP_PASSWORD)
+        status, select_data = mail.select("INBOX", readonly=True)
+        if status != "OK" or not select_data or not select_data[0]:
+            return "unknown", "Inbox unavailable"
+
+        total_msgs = int(select_data[0])
+        if total_msgs <= 0:
+            return "unknown", "Inbox empty"
+
+        start_id = max(1, total_msgs - lookback_msgs + 1)
+        for msg_id in range(total_msgs, start_id - 1, -1):
+            ok, msg_data = mail.fetch(str(msg_id).encode(), "(RFC822)")
+            if ok != "OK" or not msg_data or not isinstance(msg_data[0], tuple):
+                continue
+
+            msg = email_lib.message_from_bytes(msg_data[0][1])
+            recipients = " ".join(
+                filter(
+                    None,
+                    [
+                        msg.get("To", ""),
+                        msg.get("Delivered-To", ""),
+                        msg.get("X-Original-To", ""),
+                        msg.get("X-Forwarded-To", ""),
+                        msg.get("Cc", ""),
+                    ],
+                )
+            ).lower()
+            raw_text, raw_html = _extract_email_parts(msg)
+            combined = f"{raw_text}\n{raw_html}".lower()
+
+            if target_lower not in recipients and target_lower not in combined:
+                continue
+
+            sender = _extract_sender_addr(msg.get("From", ""))
+            if sender in VALID_NETFLIX_SENDERS:
+                return "valid", f"Matched From: {sender}"
+            if sender in INVALID_NETFLIX_SENDERS:
+                return "invalid", f"Matched From: {sender}"
+            return "unknown", f"Latest Netflix mail From: {sender or 'unknown'}"
+
+        return "unknown", "No matching message in recent INBOX window"
+    finally:
+        try:
+            mail.logout()
+        except Exception:
+            pass
 
 
 def _extract_otp_code(plain_text: str, is_disney: bool) -> str | None:
@@ -647,7 +716,6 @@ def fetch_reset_link_sync(target_email: str, max_age_minutes: int = 30) -> tuple
             if target_lower not in recipients and target_lower not in combined.lower():
                 continue
 
-            # Match actual tokenised reset links (not bare /LoginHelp)
             m = re.search(
                 r"https://(?:www\.)?netflix\.com/password\?[^\s\"'<>]+",
                 combined,
@@ -793,7 +861,6 @@ async def change_password_via_link_sync(
             await page.goto(reset_url, wait_until="domcontentloaded", timeout=45000)
             await page.wait_for_timeout(2000)
 
-            # Dismiss EU/FR cookie banner if shown
             for cookie_sel in [
                 'button:has-text("Accept")',
                 'button:has-text("Accepter")',
@@ -2127,7 +2194,7 @@ async def buy_netflix_country(update: Update, context: ContextTypes.DEFAULT_TYPE
                         (user.id, f"Netflix Monthly ({country.upper()})", price, acc_id),
                     )
                     conn.commit()
-                    clean_password = password.split("|", 1)[0].strip()
+                    clean_password = (password or "").split("|", 1)[0].strip()
                     assigned_account = {"id": acc_id, "email": email, "password": clean_password}
                     break
                 else:
@@ -2142,11 +2209,16 @@ async def buy_netflix_country(update: Update, context: ContextTypes.DEFAULT_TYPE
                     conn.commit()
 
     if assigned_account:
+        pwd_line = (
+            f"{em('emoji_key')} Password: <code>{html.escape(assigned_account['password'])}</code>\n"
+            if assigned_account["password"]
+            else f"{em('emoji_key')} Login / Reset: <i>Use email + code/reset link below</i>\n"
+        )
         await status_msg.edit_text(
             f"{em('emoji_netflix')} <b>Netflix Monthly Delivered!</b>\n\n"
             f"{em('emoji_globe')} Country: <b>{country_label(country)}</b>\n"
             f"{em('emoji_mail')} Email: <code>{html.escape(assigned_account['email'])}</code>\n"
-            f"{em('emoji_key')} Password: <code>{html.escape(assigned_account['password'])}</code>\n"
+            f"{pwd_line}"
             f"{em('emoji_lock')} Mail Access: <b>30 Days</b> (Sign-In, Verification, HH &amp; Reset)\n\n"
             "<i>Tap below or use 'Get Mail Code / HH' on the main menu anytime.</i>",
             parse_mode="HTML",
@@ -2308,8 +2380,11 @@ async def handle_add_country(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     context.user_data["add_country"] = country
 
-    if mode == "single" and ":" in prefill:
-        email, password = prefill.split(":", 1)
+    if mode == "single" and "@" in prefill:
+        if ":" in prefill:
+            email, password = prefill.split(":", 1)
+        else:
+            email, password = prefill, ""
         ok, msg = add_single_account(email, password, stock_type=stock_type, country=country, service="netflix")
         await query.edit_message_text(f"{em('emoji_check') if ok else em('emoji_warn')} {msg}", parse_mode="HTML")
         return ConversationHandler.END
@@ -2317,14 +2392,14 @@ async def handle_add_country(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if mode == "single":
         await query.edit_message_text(
             f"{em('emoji_box')} Adding to <b>NETFLIX / {stock_type.upper()} / {country_label(country)}</b>\n\n"
-            "Send the account as <code>email@example.com:password|cookie</code> (or /cancel):",
+            "Send the account email (e.g. <code>email@example.com</code>), or /cancel:",
             parse_mode="HTML",
         )
         return WAITING_SINGLE_ACCOUNT
 
     await query.edit_message_text(
         f"{em('emoji_box')} Adding Bulk to <b>NETFLIX / {stock_type.upper()} / {country_label(country)}</b>\n\n"
-        "Paste <code>email:password|cookie</code> lines (one per line), or /cancel:",
+        "Paste one email per line (no password/cookie needed), or /cancel:",
         parse_mode="HTML",
     )
     return WAITING_BULK_ACCOUNTS
@@ -2338,26 +2413,16 @@ async def receive_single_account(update: Update, context: ContextTypes.DEFAULT_T
     stock_type = context.user_data.get("add_stock_type", "new")
     country = context.user_data.get("add_country", "indo")
 
-    if service == "disney":
-        if ":" in raw:
-            email, password = raw.split(":", 1)
-        else:
-            email, password = raw, ""
-        ok, msg = add_single_account(email, password, stock_type="new", country="global", service="disney")
-        await update.message.reply_text(f"{em('emoji_check') if ok else em('emoji_warn')} {msg}", parse_mode="HTML")
-        return ConversationHandler.END
+    if ":" in raw:
+        email, password = raw.split(":", 1)
+    else:
+        email, password = raw, ""
 
-    if ":" not in raw:
-        await update.message.reply_text("Format: <code>email:password|cookie</code> or /cancel", parse_mode="HTML")
-        return WAITING_SINGLE_ACCOUNT
-    email, password = raw.split(":", 1)
-    ok, msg = add_single_account(
-        email,
-        password,
-        stock_type=stock_type,
-        country=country,
-        service="netflix",
-    )
+    if service == "disney":
+        ok, msg = add_single_account(email, password, stock_type="new", country="global", service="disney")
+    else:
+        ok, msg = add_single_account(email, password, stock_type=stock_type, country=country, service="netflix")
+
     await update.message.reply_text(f"{em('emoji_check') if ok else em('emoji_warn')} {msg}", parse_mode="HTML")
     return ConversationHandler.END
 
@@ -2373,17 +2438,13 @@ async def cmd_addbulk_receive(update: Update, context: ContextTypes.DEFAULT_TYPE
         ln = ln.strip()
         if not ln:
             continue
+        if ":" in ln:
+            email, password = ln.split(":", 1)
+        else:
+            email, password = ln, ""
         if service == "disney":
-            if ":" in ln:
-                email, password = ln.split(":", 1)
-            else:
-                email, password = ln, ""
             ok, _ = add_single_account(email, password, stock_type="new", country="global", service="disney")
         else:
-            if ":" not in ln:
-                skipped += 1
-                continue
-            email, password = ln.split(":", 1)
             ok, _ = add_single_account(email, password, stock_type=stock_type, country=country, service="netflix")
         if ok:
             added += 1
@@ -2394,6 +2455,33 @@ async def cmd_addbulk_receive(update: Update, context: ContextTypes.DEFAULT_TYPE
         parse_mode="HTML",
     )
     return ConversationHandler.END
+
+
+async def cmd_checkimap(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update):
+        return
+    if not context.args:
+        await update.message.reply_text("Usage: <code>/checkimap email@domain.com</code>", parse_mode="HTML")
+        return
+
+    target_email = context.args[0].strip().lower()
+    checking = await update.message.reply_text(
+        f"{em('emoji_refresh')} Checking latest Netflix email header for <code>{html.escape(target_email)}</code>...",
+        parse_mode="HTML",
+    )
+    try:
+        status, detail = await asyncio.wait_for(
+            asyncio.to_thread(check_netflix_imap_status_sync, target_email, 50),
+            timeout=25.0,
+        )
+    except asyncio.TimeoutError:
+        status, detail = "unknown", "IMAP check timed out"
+
+    icon = em("emoji_check") if status == "valid" else (em("emoji_cross") if status == "invalid" else em("emoji_warn"))
+    await checking.edit_text(
+        f"{icon} <b>{status.upper()}</b> — <code>{html.escape(target_email)}</code>\n{html.escape(detail)}",
+        parse_mode="HTML",
+    )
 
 
 async def cmd_resetpass(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -3081,8 +3169,9 @@ async def cmd_adminhelp(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
     await update.message.reply_text(
         f"{em('emoji_box')} <b>Admin Commands</b>\n\n"
-        "• <code>/addaccount</code> — Add 1 account (Netflix or Disney+)\n"
-        "• <code>/addbulk</code> — Add multiple accounts (Netflix or Disney+)\n"
+        "• <code>/addaccount</code> — Add 1 account (Netflix email-only or Disney+)\n"
+        "• <code>/addbulk</code> — Add multiple accounts (Netflix email-only or Disney+)\n"
+        "• <code>/checkimap email@domain.com</code> — Check latest Netflix From header in IMAP\n"
         "• <code>/resetpass email@domain.com:BR</code> — Send password reset via proxy\n"
         "• <code>/changepass email@domain.com:BR NewPass</code> — Change password using latest reset link\n"
         "• <code>/bulkchangepass</code> — Set one new password, then paste <code>email:CC</code> lines\n"
@@ -3146,6 +3235,7 @@ def main() -> None:
     )
 
     app.add_handler(conv_handler)
+    app.add_handler(CommandHandler("checkimap", cmd_checkimap))
     app.add_handler(CommandHandler("renew", cmd_renew))
     app.add_handler(CommandHandler("resetpass", cmd_resetpass))
     app.add_handler(CommandHandler("changepass", cmd_changepass))
