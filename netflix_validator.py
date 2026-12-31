@@ -16,6 +16,16 @@ INVALID_NETFLIX_SENDERS = (
     "info@join.netflix.com",
 )
 
+COUNTRY_NAMES = {
+    "DE": "Germany", "US": "United States", "GB": "United Kingdom", "UK": "United Kingdom",
+    "FR": "France", "ES": "Spain", "IT": "Italy", "NL": "Netherlands", "BR": "Brazil",
+    "MX": "Mexico", "CA": "Canada", "AU": "Australia", "JP": "Japan", "KR": "South Korea",
+    "ID": "Indonesia", "MY": "Malaysia", "SG": "Singapore", "PH": "Philippines", "TH": "Thailand",
+    "IN": "India", "TR": "Turkey", "PL": "Poland", "SE": "Sweden", "NO": "Norway", "AT": "Austria",
+    "CH": "Switzerland", "BE": "Belgium", "PT": "Portugal", "AR": "Argentina", "CO": "Colombia",
+    "CL": "Chile", "PE": "Peru", "SA": "Saudi Arabia", "AE": "UAE", "ZA": "South Africa",
+}
+
 
 def _decode_header(value: str) -> str:
     if not value:
@@ -49,11 +59,23 @@ def _extract_body_text(msg) -> str:
     return "\n".join(chunks).lower()
 
 
+def _extract_account_country(body_text: str) -> str:
+    # 1. Netflix SRC footer code, e.g. "SRC: ..._en_DE_EVO" -> "Germany (DE)"
+    src_match = re.search(r"src:\s*[a-z0-9_-]+_[a-z]{2}_([a-z]{2})_[a-z0-9]+", body_text, re.IGNORECASE)
+    if src_match:
+        cc = src_match.group(1).upper()
+        name = COUNTRY_NAMES.get(cc)
+        return f"{name} ({cc})" if name else cc
+
+    # 2. Fallback: "Netflix Services <Country>"
+    svc_match = re.search(r"netflix services\s+([a-z]+)", body_text, re.IGNORECASE)
+    if svc_match:
+        return svc_match.group(1).title()
+
+    return "Unknown"
+
+
 def _detect_sender_status(msg) -> tuple[str, str]:
-    """
-    Checks outer From/Reply-To/X-Original-From first, then forwarded body text.
-    Returns ('valid' | 'invalid' | 'unknown', matched_sender_or_from).
-    """
     header_blob = " ".join(
         [
             _decode_header(msg.get("From", "")),
@@ -69,7 +91,6 @@ def _detect_sender_status(msg) -> tuple[str, str]:
         if s in header_blob:
             return "invalid", s
 
-    # Fallback for forwarded emails where outer From is rewritten
     body = _extract_body_text(msg)
     for s in VALID_NETFLIX_SENDERS:
         if s in body:
@@ -85,7 +106,8 @@ def _detect_sender_status(msg) -> tuple[str, str]:
 async def check_netflix_credentials(email: str, password: str = "") -> tuple[bool, str]:
     """
     Searches Gmail ([Gmail]/All Mail, fallback INBOX) for `email`,
-    inspects the last 2 matching messages, and checks their From address.
+    inspects the last 2 matching messages, checks their From address,
+    and extracts the account country from the Netflix email footer.
     """
     if not IMAP_EMAIL or not IMAP_APP_PASSWORD:
         return False, "IMAP not configured"
@@ -98,20 +120,17 @@ async def check_netflix_credentials(email: str, password: str = "") -> tuple[boo
     try:
         mail.login(IMAP_EMAIL, IMAP_APP_PASSWORD)
 
-        # Prefer Gmail All Mail so archived/labeled emails are found too
         status, _ = mail.select('"[Gmail]/All Mail"', readonly=True)
         if status != "OK":
             status, _ = mail.select("INBOX", readonly=True)
         if status != "OK":
             return False, "IMAP mailbox unavailable"
 
-        # Search for any message mentioning the target email (header or body)
         status, data = mail.search(None, "TEXT", f'"{target}"')
         if status != "OK" or not data or not data[0]:
             return False, f"No email found in IMAP for {target}"
 
         msg_ids = data[0].split()
-        # Take only the last 2 matching messages (newest first)
         last_two = list(reversed(msg_ids[-2:]))
 
         seen_senders = []
@@ -125,7 +144,8 @@ async def check_netflix_credentials(email: str, password: str = "") -> tuple[boo
             seen_senders.append(detail)
 
             if verdict == "valid":
-                return True, f"IMAP valid ({detail})"
+                acct_country = _extract_account_country(_extract_body_text(msg))
+                return True, f"IMAP valid ({detail}) | COUNTRY:{acct_country}"
             if verdict == "invalid":
                 return False, f"IMAP invalid ({detail})"
 
