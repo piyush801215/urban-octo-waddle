@@ -40,7 +40,7 @@ BSC_RPC_URL = os.environ.get("BSC_RPC_URL", "https://bsc-dataseed.binance.org/")
 
 # Gemini AI Settings for QRIS Screenshot Validation
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 
 # Pay Later Settings (2 or 3 days)
 PAYLATER_DAYS = int(os.environ.get("PAYLATER_DAYS", "3"))
@@ -343,6 +343,12 @@ def country_label(code: str) -> str:
 
 def service_label(service: str) -> str:
     return "Disney+" if service == "disney" else "Netflix"
+
+
+def parse_detected_country(reason: str) -> str:
+    if "| COUNTRY:" in (reason or ""):
+        return reason.split("| COUNTRY:", 1)[1].strip()
+    return "Unknown"
 
 
 def get_account_price_usd() -> Decimal:
@@ -1084,7 +1090,7 @@ def build_home_text(user, balance: Decimal) -> str:
         "<blockquote>"
         f"{em('emoji_shop')} <b>Shop:</b> Netflix (Indo / Malay) &amp; {em('emoji_disney')} Disney+\n"
         f"{em('emoji_paylater')} <b>Pay Later:</b> Get now, pay in {PAYLATER_DAYS} days via QRIS or Binance\n"
-        f"{em('emoji_mail')} <b>Get Mail Code / HH:</b> sign-in, reset &amp; household codes\n"
+        f"{em('emoji_mail')} <b>Get Mail Code / HH:</b> just type your account email anytime!\n"
         f"{em('emoji_report')} <b>Report Account:</b> request replacement if wiped/hold\n"
         f"{em('emoji_deposit')} <b>Deposit:</b> add funds via BEP20 or QRIS\n"
         f"{em('emoji_profile')} <b>My Profile:</b> balance and orders"
@@ -1095,7 +1101,7 @@ def build_home_text(user, balance: Decimal) -> str:
         f'Terms of Service: <a href="{tos_url}">Read here</a>\n\n'
         f"{em('emoji_netflix')} <b>Made By:</b> @mizu221\n"
         f"{em('emoji_wallet')} <b>Wallet Balance:</b> <code>${balance:.2f} USD</code>\n\n"
-        "<i>Choose an option below to continue.</i>"
+        "<i>Choose an option below or send your purchased email directly to get a code.</i>"
     )
 
 
@@ -1128,7 +1134,6 @@ async def check_paylater_dues(context: ContextTypes.DEFAULT_TYPE) -> None:
 
     with psycopg.connect(DATABASE_URL) as conn:
         with conn.cursor() as cur:
-            # 1) Revoke access for overdue unpaid orders
             cur.execute(
                 """
                 SELECT p.id, p.telegram_id, p.account_id, p.amount_usd, a.email
@@ -1186,7 +1191,6 @@ async def check_paylater_dues(context: ContextTypes.DEFAULT_TYPE) -> None:
                 except Exception:
                     pass
 
-            # 2) Send 24h (stage 1) and 6h (stage 2) reminders
             cur.execute(
                 """
                 SELECT p.id, p.telegram_id, p.amount_usd, p.due_at, p.reminder_stage, a.email
@@ -1399,7 +1403,14 @@ async def handle_paylater_buy(update: Update, context: ContextTypes.DEFAULT_TYPE
                     )
                     pl_id, due_at = cur.fetchone()
                     conn.commit()
-                    assigned = {"id": acc_id, "email": acc_email, "password": "", "pl_id": pl_id, "due_at": due_at}
+                    assigned = {
+                        "id": acc_id,
+                        "email": acc_email,
+                        "password": "",
+                        "pl_id": pl_id,
+                        "due_at": due_at,
+                        "acct_country": "Global",
+                    }
     else:
         while True:
             with psycopg.connect(DATABASE_URL) as conn:
@@ -1456,7 +1467,14 @@ async def handle_paylater_buy(update: Update, context: ContextTypes.DEFAULT_TYPE
                         pl_id, due_at = cur.fetchone()
                         conn.commit()
                         clean_pwd = (acc_pwd or "").split("|", 1)[0].strip()
-                        assigned = {"id": acc_id, "email": acc_email, "password": clean_pwd, "pl_id": pl_id, "due_at": due_at}
+                        assigned = {
+                            "id": acc_id,
+                            "email": acc_email,
+                            "password": clean_pwd,
+                            "pl_id": pl_id,
+                            "due_at": due_at,
+                            "acct_country": parse_detected_country(reason),
+                        }
                         break
                     else:
                         cur.execute(
@@ -1482,11 +1500,12 @@ async def handle_paylater_buy(update: Update, context: ContextTypes.DEFAULT_TYPE
     await status_msg.edit_text(
         f"{em('emoji_paylater')} <b>Pay Later Order #{assigned['pl_id']} Delivered!</b>\n\n"
         f"{em('emoji_globe')} Product: <b>{html.escape(product_name)}</b>\n"
+        f"{em('emoji_globe')} Account Country: <b>{html.escape(assigned['acct_country'])}</b>\n"
         f"{em('emoji_mail')} Email: <code>{html.escape(assigned['email'])}</code>\n"
         f"{pwd_line}"
         f"{em('emoji_deposit')} Amount Due: <code>${price:.2f} USD</code>\n"
         f"{em('emoji_warn')} Due By: <b>{due_str}</b> ({PAYLATER_DAYS} days)\n\n"
-        "<i>Pay via QRIS or Binance before the due date to extend mail access to 30 days. Unpaid orders lose access automatically.</i>",
+        "<i>Type your email anytime in this chat to get codes. Pay before the due date or access will be removed.</i>",
         parse_mode="HTML",
         reply_markup=InlineKeyboardMarkup([
             [styled_btn("Get Code / HH / Reset", callback_data=f"get_code_{assigned['id']}", style="primary", emoji_key="emoji_lock")],
@@ -1499,7 +1518,7 @@ async def handle_paylater_buy(update: Update, context: ContextTypes.DEFAULT_TYPE
         text=(
             f"{em('emoji_paylater')} <b>New Pay Later Order #{assigned['pl_id']}</b>\n"
             f"User: <code>{user.id}</code> (@{html.escape(user.username or 'N/A')})\n"
-            f"Account: <code>{html.escape(assigned['email'])}</code>\n"
+            f"Account: <code>{html.escape(assigned['email'])}</code> ({html.escape(assigned['acct_country'])})\n"
             f"Due: <code>${price:.2f} USD</code> by <b>{due_str}</b>"
         ),
         parse_mode="HTML",
@@ -1511,7 +1530,7 @@ async def handle_paylater_qris_pick(update: Update, context: ContextTypes.DEFAUL
     await query.answer()
     parts = query.data.split("_")
     order_id = int(parts[2])
-    which = parts[3]  # avee or orla
+    which = parts[3]
 
     context.user_data["qris_mode"] = "paylater"
     context.user_data["qris_order_id"] = order_id
@@ -1777,7 +1796,7 @@ async def handle_paylater_admin_decision(update: Update, context: ContextTypes.D
     await query.answer()
 
     parts = query.data.split("_")
-    action = parts[1]  # approve or reject
+    action = parts[1]
     order_id = int(parts[2])
 
     with psycopg.connect(DATABASE_URL) as conn:
@@ -2197,7 +2216,12 @@ async def handle_rep_country_select(update: Update, context: ContextTypes.DEFAUL
                     )
                     conn.commit()
                     clean_pwd = (password or "").split("|", 1)[0].strip()
-                    assigned = {"id": acc_id, "email": email, "password": clean_pwd}
+                    assigned = {
+                        "id": acc_id,
+                        "email": email,
+                        "password": clean_pwd,
+                        "acct_country": parse_detected_country(reason),
+                    }
                     break
                 else:
                     cur.execute(
@@ -2218,11 +2242,12 @@ async def handle_rep_country_select(update: Update, context: ContextTypes.DEFAUL
         )
         await status_msg.edit_text(
             f"{em('emoji_check')} <b>Replacement Account Delivered!</b>\n\n"
-            f"{em('emoji_globe')} Country: <b>{country_label(country)}</b>\n"
+            f"{em('emoji_globe')} Region: <b>{country_label(country)}</b>\n"
+            f"{em('emoji_globe')} Account Country: <b>{html.escape(assigned['acct_country'])}</b>\n"
             f"{em('emoji_mail')} Email: <code>{html.escape(assigned['email'])}</code>\n"
             f"{pwd_line}"
             f"{em('emoji_lock')} Mail Access: <b>30 Days</b> (Sign-In, Verification, HH &amp; Reset)\n\n"
-            "<i>Tap below anytime to fetch codes/links for this replacement account.</i>",
+            "<i>Tap below or type your email directly in chat anytime to fetch codes/links.</i>",
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([
                 [styled_btn("Get Code / HH / Reset", callback_data=f"get_code_{assigned['id']}", style="primary", emoji_key="emoji_lock")],
@@ -2234,7 +2259,7 @@ async def handle_rep_country_select(update: Update, context: ContextTypes.DEFAUL
             text=(
                 f"{em('emoji_check')} <b>Replacement Delivered (#{req_id})</b>\n"
                 f"Buyer: <code>{user.id}</code> (@{html.escape(user.username or 'N/A')})\n"
-                f"Country: <b>{country_label(country)}</b>\n"
+                f"Account Country: <b>{html.escape(assigned['acct_country'])}</b>\n"
                 f"Account: <code>{html.escape(assigned['email'])}</code>"
             ),
             parse_mode="HTML",
@@ -2261,7 +2286,7 @@ async def handle_rep_country_select(update: Update, context: ContextTypes.DEFAUL
                 pass
 
 
-# --- MAIL ACCESS ---
+# --- MAIL ACCESS & DIRECT EMAIL TYPING ---
 
 async def menu_mail_lookup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     query = update.callback_query
@@ -2269,13 +2294,13 @@ async def menu_mail_lookup(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
     text = (
         f"{em('emoji_mail')} <b>Email Access — Get Code / Link</b>\n\n"
-        "Type and send the <b>account email</b> you purchased (e.g. <code>rex867@gmail.com</code>).\n\n"
+        "Type and send the <b>account email</b> you purchased (e.g. <code>rex867@gmail.com</code>).\n"
+        "<i>Tip: You can also type your email directly in this chat anytime without tapping this button!</i>\n\n"
         "Supported automatically (Netflix &amp; Disney+):\n"
         f"• {em('emoji_lock')} Sign-In Code\n"
         f"• {em('emoji_check')} Verification Code\n"
         f"• {em('emoji_house')} Household / Temporary Access Link\n"
-        f"• {em('emoji_key')} Password Reset Link\n\n"
-        "<i>Email access is active for 30 days from purchase (renewable via admin).</i>"
+        f"• {em('emoji_key')} Password Reset Link"
     )
     keyboard = InlineKeyboardMarkup([
         [styled_btn("Cancel", callback_data="back_home", style="danger", emoji_key="emoji_cross")]
@@ -2392,6 +2417,46 @@ async def receive_mail_lookup(update: Update, context: ContextTypes.DEFAULT_TYPE
         context=context,
     )
     return ConversationHandler.END
+
+
+async def handle_direct_email_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Allows any user to simply type their purchased email in chat to get their code."""
+    if not update.message or not update.message.text:
+        return
+    text = update.message.text.strip().lower()
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", text):
+        return
+
+    user = update.effective_user
+    with psycopg.connect(DATABASE_URL) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, email, access_expires_at
+                FROM netflix_accounts
+                WHERE LOWER(email) = %s AND sold_to_telegram_id = %s
+                LIMIT 1
+                """,
+                (text, user.id),
+            )
+            row = cur.fetchone()
+
+    if not row:
+        await update.message.reply_text(
+            f"{em('emoji_cross')} <code>{html.escape(text)}</code> was not found in your purchased accounts.",
+            parse_mode="HTML",
+        )
+        return
+
+    acc_id, acc_email, expires_at = row
+    await _run_mail_check_and_notify(
+        user=user,
+        acc_id=acc_id,
+        acc_email=acc_email,
+        expires_at=expires_at,
+        reply_target=update.message,
+        context=context,
+    )
 
 
 async def handle_get_code(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2908,9 +2973,8 @@ async def buy_disney(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         await query.edit_message_text(
             f"{em('emoji_disney')} <b>Disney+ Account Delivered!</b>\n\n"
             f"{em('emoji_mail')} Email: <code>{html.escape(assigned_account['email'])}</code>\n"
-            f"{em('emoji_key')} Login / Reset: <i>Use the email on Disney+, then tap below for your code or reset link.</i>\n"
-            f"{em('emoji_lock')} Mail Access: <b>30 Days</b>\n\n"
-            "<i>You can also use 'Get Mail Code / HH' on the main menu anytime.</i>",
+            f"{em('emoji_key')} Login / Reset: <i>Use the email on Disney+, then tap below or type the email here for your code.</i>\n"
+            f"{em('emoji_lock')} Mail Access: <b>30 Days</b>",
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([
                 [styled_btn("Get Code / Reset Link", callback_data=f"get_code_{assigned_account['id']}", style="primary", emoji_key="emoji_lock")],
@@ -3046,7 +3110,12 @@ async def buy_netflix_country(update: Update, context: ContextTypes.DEFAULT_TYPE
                     )
                     conn.commit()
                     clean_password = (password or "").split("|", 1)[0].strip()
-                    assigned_account = {"id": acc_id, "email": email, "password": clean_password}
+                    assigned_account = {
+                        "id": acc_id,
+                        "email": email,
+                        "password": clean_password,
+                        "acct_country": parse_detected_country(reason),
+                    }
                     break
                 else:
                     cur.execute(
@@ -3067,11 +3136,12 @@ async def buy_netflix_country(update: Update, context: ContextTypes.DEFAULT_TYPE
         )
         await status_msg.edit_text(
             f"{em('emoji_netflix')} <b>Netflix Monthly Delivered!</b>\n\n"
-            f"{em('emoji_globe')} Country: <b>{country_label(country)}</b>\n"
+            f"{em('emoji_globe')} Region: <b>{country_label(country)}</b>\n"
+            f"{em('emoji_globe')} Account Country: <b>{html.escape(assigned_account['acct_country'])}</b>\n"
             f"{em('emoji_mail')} Email: <code>{html.escape(assigned_account['email'])}</code>\n"
             f"{pwd_line}"
             f"{em('emoji_lock')} Mail Access: <b>30 Days</b> (Sign-In, Verification, HH &amp; Reset)\n\n"
-            "<i>Tap below or use 'Get Mail Code / HH' on the main menu anytime.</i>",
+            "<i>Tap below or type your email directly in chat anytime to get codes/links.</i>",
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([
                 [styled_btn("Get Code / HH / Reset", callback_data=f"get_code_{assigned_account['id']}", style="primary", emoji_key="emoji_lock")],
@@ -3083,7 +3153,7 @@ async def buy_netflix_country(update: Update, context: ContextTypes.DEFAULT_TYPE
             text=(
                 f"{em('emoji_netflix')} <b>Netflix Monthly Sold ({country_label(country)})</b>\n"
                 f"User: <code>{user.id}</code> (@{html.escape(user.username or 'N/A')})\n"
-                f"Account: <code>{html.escape(assigned_account['email'])}</code>\n"
+                f"Account: <code>{html.escape(assigned_account['email'])}</code> ({html.escape(assigned_account['acct_country'])})\n"
                 f"Paid: <code>${price:.2f} USD</code> (Wallet)"
             ),
             parse_mode="HTML",
@@ -3812,6 +3882,47 @@ async def cmd_setemojis(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     )
 
 
+async def cmd_setemoji(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update):
+        return
+
+    msg = update.message
+    entities = msg.entities or []
+    ids = [e.custom_emoji_id for e in entities if e.type == "custom_emoji" and e.custom_emoji_id]
+
+    if not context.args or not ids:
+        await msg.reply_text(
+            "Usage: <code>/setemoji &lt;number or name&gt; &lt;premium_emoji&gt;</code>\n"
+            "Example: <code>/setemoji 21 🕒</code> or <code>/setemoji paylater 🕒</code>",
+            parse_mode="HTML",
+        )
+        return
+
+    target = context.args[0].strip().lower()
+    key = None
+    if target.isdigit():
+        idx = int(target) - 1
+        if 0 <= idx < len(EMOJI_SETTING_KEYS):
+            key = EMOJI_SETTING_KEYS[idx]
+    else:
+        candidate = target if target.startswith("emoji_") else f"emoji_{target}"
+        if candidate in EMOJI_SETTING_KEYS:
+            key = candidate
+
+    if not key:
+        await msg.reply_text(
+            f"{em('emoji_warn')} Invalid slot. Use 1–{len(EMOJI_SETTING_KEYS)} or a name like <code>paylater</code>, <code>shop</code>, <code>qris</code>.",
+            parse_mode="HTML",
+        )
+        return
+
+    set_setting(key, ids[0])
+    await msg.reply_text(
+        f"{em('emoji_check')} Updated <code>{key}</code> = <code>{ids[0]}</code>. Run /start to see it.",
+        parse_mode="HTML",
+    )
+
+
 async def cmd_setprice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_admin(update):
         return
@@ -4076,6 +4187,7 @@ async def cmd_adminhelp(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "• <code>/stock</code> — View Netflix &amp; Disney+ stock\n"
         "• <code>/renew &lt;email&gt; [days]</code> — Extend buyer's mail access\n"
         f"• <code>/setemojis</code> + up to {len(EMOJI_SETTING_KEYS)} Premium emojis — Save all custom icons\n"
+        "• <code>/setemoji &lt;slot/name&gt; &lt;emoji&gt;</code> — Update 1 single custom icon\n"
         "• <code>/setprice 5.00</code> — Set Netflix Monthly price\n"
         "• <code>/setdisneyprice 4.00</code> — Set Disney+ price\n"
         "• <code>/setchannel https://t.me/yourchannel</code> — Set Channel link\n"
@@ -4153,6 +4265,7 @@ def main() -> None:
     app.add_handler(CommandHandler("resetpass", cmd_resetpass))
     app.add_handler(CommandHandler("changepass", cmd_changepass))
     app.add_handler(CommandHandler("setemojis", cmd_setemojis))
+    app.add_handler(CommandHandler("setemoji", cmd_setemoji))
     app.add_handler(CommandHandler("setprice", cmd_setprice))
     app.add_handler(CommandHandler("setdisneyprice", cmd_setdisneyprice))
     app.add_handler(CommandHandler("setchannel", cmd_setchannel))
@@ -4181,6 +4294,9 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(buy_netflix_country, pattern=r"^buy_netflix_(indo|malay)$"))
     app.add_handler(CallbackQueryHandler(buy_disney, pattern="^buy_disney$"))
     app.add_handler(CallbackQueryHandler(start, pattern="^back_home$"))
+
+    # Direct email typing handler (must stay after ConversationHandler)
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_direct_email_message))
 
     if app.job_queue:
         app.job_queue.run_repeating(check_paylater_dues, interval=1800, first=30)
