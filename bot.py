@@ -42,8 +42,9 @@ BSC_RPC_URL = os.environ.get("BSC_RPC_URL", "https://bsc-dataseed.binance.org/")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 
-# Pay Later Settings (2 or 3 days)
+# Pay Later & Stock Alert Settings
 PAYLATER_DAYS = int(os.environ.get("PAYLATER_DAYS", "3"))
+LOW_STOCK_THRESHOLD = int(os.environ.get("LOW_STOCK_THRESHOLD", "3"))
 
 # IMAP Settings for Gmail (use a Google App Password, not your main password)
 IMAP_HOST = os.environ.get("IMAP_HOST", "imap.gmail.com").strip()
@@ -151,6 +152,18 @@ def init_db() -> None:
             cur.execute(sql)
             cur.execute(
                 """
+                ALTER TABLE users
+                ADD COLUMN IF NOT EXISTS paylater_allowed BOOLEAN NOT NULL DEFAULT FALSE
+                """
+            )
+            cur.execute(
+                """
+                ALTER TABLE users
+                ADD COLUMN IF NOT EXISTS is_banned BOOLEAN NOT NULL DEFAULT FALSE
+                """
+            )
+            cur.execute(
+                """
                 ALTER TABLE netflix_accounts
                 ADD COLUMN IF NOT EXISTS access_expires_at TIMESTAMPTZ
                 """
@@ -171,6 +184,12 @@ def init_db() -> None:
                 """
                 ALTER TABLE netflix_accounts
                 ADD COLUMN IF NOT EXISTS service TEXT NOT NULL DEFAULT 'netflix'
+                """
+            )
+            cur.execute(
+                """
+                ALTER TABLE netflix_accounts
+                ADD COLUMN IF NOT EXISTS renewal_reminded BOOLEAN NOT NULL DEFAULT FALSE
                 """
             )
             cur.execute(
@@ -271,6 +290,37 @@ def is_assistant_or_admin(user) -> bool:
     if user.username and user.username.lstrip("@").lower() == ASSISTANT_USERNAME:
         return True
     return False
+
+
+def is_user_banned(telegram_id: int) -> bool:
+    if telegram_id == ADMIN_CHAT_ID:
+        return False
+    with psycopg.connect(DATABASE_URL) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT is_banned FROM users WHERE telegram_id = %s", (telegram_id,))
+            row = cur.fetchone()
+            return bool(row and row[0])
+
+
+def can_use_paylater(telegram_id: int) -> bool:
+    if telegram_id == ADMIN_CHAT_ID:
+        return True
+    with psycopg.connect(DATABASE_URL) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT paylater_allowed, is_banned FROM users WHERE telegram_id = %s",
+                (telegram_id,),
+            )
+            u = cur.fetchone()
+            if u and u[1]:
+                return False
+            if u and u[0]:
+                return True
+            cur.execute(
+                "SELECT 1 FROM orders WHERE telegram_id = %s AND status = 'fulfilled' LIMIT 1",
+                (telegram_id,),
+            )
+            return cur.fetchone() is not None
 
 
 def get_setting(key: str, default: str) -> str:
@@ -399,6 +449,40 @@ def get_balance(telegram_id: int) -> Decimal:
             cur.execute("SELECT balance_usd FROM users WHERE telegram_id = %s", (telegram_id,))
             row = cur.fetchone()
             return Decimal(str(row[0])) if row else Decimal("0")
+
+
+async def check_and_alert_low_stock(
+    context: ContextTypes.DEFAULT_TYPE, service: str, stock_type: str, country: str
+) -> None:
+    with psycopg.connect(DATABASE_URL) as conn:
+        with conn.cursor() as cur:
+            if service == "disney":
+                cur.execute(
+                    "SELECT COUNT(*) FROM netflix_accounts WHERE status = 'available' AND service = 'disney' AND stock_type = 'new'"
+                )
+            else:
+                cur.execute(
+                    """
+                    SELECT COUNT(*) FROM netflix_accounts
+                    WHERE status = 'available' AND service = %s AND stock_type = %s AND country = %s
+                    """,
+                    (service, stock_type, country),
+                )
+            remaining = cur.fetchone()[0]
+
+    if remaining <= LOW_STOCK_THRESHOLD:
+        try:
+            await context.bot.send_message(
+                chat_id=ADMIN_CHAT_ID,
+                text=(
+                    f"{em('emoji_warn')} <b>Low Stock Alert!</b>\n"
+                    f"Pool: <b>{service_label(service).upper()} / {stock_type.upper()} / {country_label(country)}</b>\n"
+                    f"Remaining: <b>{remaining}</b> account(s)"
+                ),
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
 
 
 def add_single_account(
@@ -1108,6 +1192,14 @@ def build_home_text(user, balance: Decimal) -> str:
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     user = update.effective_user
     balance = ensure_user(user)
+    if is_user_banned(user.id):
+        msg = f"{em('emoji_cross')} Your account is restricted. Contact @{html.escape(ADMIN_USERNAME)}."
+        if update.message:
+            await update.message.reply_text(msg, parse_mode="HTML")
+        elif update.callback_query:
+            await update.callback_query.answer("Restricted.", show_alert=True)
+        return ConversationHandler.END
+
     text = build_home_text(user, balance)
 
     if update.message:
@@ -1127,13 +1219,14 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     return ConversationHandler.END
 
 
-# --- BACKGROUND JOB: PAY LATER REMINDERS & AUTO-REVOKE ---
+# --- BACKGROUND JOB: PAY LATER REMINDERS, AUTO-REVOKE & 30-DAY RENEWAL ALERTS ---
 
 async def check_paylater_dues(context: ContextTypes.DEFAULT_TYPE) -> None:
     now = datetime.now(timezone.utc)
 
     with psycopg.connect(DATABASE_URL) as conn:
         with conn.cursor() as cur:
+            # 1) Revoke access for overdue unpaid Pay Later orders
             cur.execute(
                 """
                 SELECT p.id, p.telegram_id, p.account_id, p.amount_usd, a.email
@@ -1187,10 +1280,21 @@ async def check_paylater_dues(context: ContextTypes.DEFAULT_TYPE) -> None:
                             f"Due: <code>${Decimal(str(amount_usd)):.2f} USD</code>"
                         ),
                         parse_mode="HTML",
+                        reply_markup=InlineKeyboardMarkup([
+                            [
+                                styled_btn("Send Reset", callback_data=f"pl_reset_{order_id}", style="danger", emoji_key="emoji_key"),
+                                styled_btn("Ban User", callback_data=f"pl_ban_{buyer_id}", style="danger", emoji_key="emoji_cross"),
+                            ],
+                            [
+                                styled_btn("Mark Paid", callback_data=f"pl_approve_{order_id}", style="success", emoji_key="emoji_check"),
+                                styled_btn("Extend +1d", callback_data=f"pl_extend_{order_id}", style="primary", emoji_key="emoji_paylater"),
+                            ],
+                        ]),
                     )
                 except Exception:
                     pass
 
+            # 2) Send 24h (stage 1) and 6h (stage 2) Pay Later reminders
             cur.execute(
                 """
                 SELECT p.id, p.telegram_id, p.amount_usd, p.due_at, p.reminder_stage, a.email
@@ -1237,6 +1341,45 @@ async def check_paylater_dues(context: ContextTypes.DEFAULT_TYPE) -> None:
                         parse_mode="HTML",
                         reply_markup=InlineKeyboardMarkup([
                             [styled_btn("Pay Due Now", callback_data="menu_paylater", style="primary", emoji_key="emoji_deposit")]
+                        ]),
+                    )
+                except Exception:
+                    pass
+
+            # 3) 30-day renewal reminder (~48h before expiry for paid accounts)
+            cur.execute(
+                """
+                SELECT a.id, a.sold_to_telegram_id, a.email, a.access_expires_at
+                FROM netflix_accounts a
+                WHERE a.status = 'sold'
+                  AND a.sold_to_telegram_id IS NOT NULL
+                  AND a.renewal_reminded = FALSE
+                  AND a.access_expires_at IS NOT NULL
+                  AND a.access_expires_at > NOW()
+                  AND a.access_expires_at <= NOW() + INTERVAL '48 hours'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM paylater_orders p
+                      WHERE p.account_id = a.id AND p.status IN ('unpaid', 'overdue_revoked', 'pending_review')
+                  )
+                """
+            )
+            expiring_rows = cur.fetchall()
+            for acc_id, buyer_id, acc_email, exp_at in expiring_rows:
+                cur.execute("UPDATE netflix_accounts SET renewal_reminded = TRUE WHERE id = %s", (acc_id,))
+                conn.commit()
+                try:
+                    await context.bot.send_message(
+                        chat_id=buyer_id,
+                        text=(
+                            f"{em('emoji_warn')} <b>30-Day Mail Access Expiring Soon</b>\n\n"
+                            f"{em('emoji_mail')} Account: <code>{html.escape(acc_email)}</code>\n"
+                            f"Expires: <b>{exp_at.strftime('%Y-%m-%d %H:%M UTC')}</b>\n\n"
+                            f"Contact <b>@{html.escape(ADMIN_USERNAME)}</b> or top up your wallet to renew!"
+                        ),
+                        parse_mode="HTML",
+                        reply_markup=InlineKeyboardMarkup([
+                            [styled_btn("Go to Shop", callback_data="menu_shop", style="primary", emoji_key="emoji_shop")],
+                            [styled_btn("Support", callback_data="menu_support", style="success", emoji_key="emoji_support")],
                         ]),
                     )
                 except Exception:
@@ -1297,6 +1440,20 @@ async def menu_paylater(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
         await query.edit_message_text(text, parse_mode="HTML", reply_markup=kb)
         return ConversationHandler.END
 
+    if not can_use_paylater(user.id):
+        await query.edit_message_text(
+            f"{em('emoji_lock')} <b>Pay Later Locked</b>\n\n"
+            "Pay Later is available for <b>repeat buyers</b> (at least 1 completed order) or admin-approved users.\n\n"
+            f"Buy your first account via wallet deposit, or contact <b>@{html.escape(ADMIN_USERNAME)}</b> to request access.",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([
+                [styled_btn("Go to Shop", callback_data="menu_shop", style="primary", emoji_key="emoji_shop")],
+                [styled_btn("Contact Admin", url=f"https://t.me/{ADMIN_USERNAME}", style="success", emoji_key="emoji_support")],
+                [styled_btn("Main Menu", callback_data="back_home", emoji_key="emoji_back")],
+            ]),
+        )
+        return ConversationHandler.END
+
     nf_price = get_account_price_usd()
     dp_price = get_disney_price_usd()
     text = (
@@ -1325,6 +1482,14 @@ async def handle_paylater_buy(update: Update, context: ContextTypes.DEFAULT_TYPE
     await query.answer()
     user = query.from_user
     ensure_user(user)
+
+    if not can_use_paylater(user.id):
+        await query.edit_message_text(
+            f"{em('emoji_lock')} Pay Later is only available for repeat buyers or approved users.",
+            parse_mode="HTML",
+            reply_markup=back_home_keyboard(),
+        )
+        return
 
     with psycopg.connect(DATABASE_URL) as conn:
         with conn.cursor() as cur:
@@ -1523,6 +1688,7 @@ async def handle_paylater_buy(update: Update, context: ContextTypes.DEFAULT_TYPE
         ),
         parse_mode="HTML",
     )
+    await check_and_alert_low_stock(context, service, "new", country)
 
 
 async def handle_paylater_qris_pick(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -1761,17 +1927,26 @@ async def receive_qris_screenshot(update: Update, context: ContextTypes.DEFAULT_
         admin_caption = (
             f"{em('emoji_qris')} <b>QRIS Deposit Proof ({merchant.upper()})</b>\n"
             f"User: {html.escape(user.full_name)} (@{html.escape(user.username or 'N/A')}, ID: <code>{user.id}</code>)\n"
-            f"Credit command: <code>/addbalance {user.id} 5.00</code>\n\n"
+            f"Custom credit: <code>/addbalance {user.id} 5.00</code>\n\n"
             f"{em('emoji_ai')} <b>AI Verdict:</b> {verdict_badge} ({html.escape(ai_conf)})\n"
             f"• Merchant: <code>{html.escape(ai_merchant)}</code>\n"
             f"• Amount: <code>{html.escape(ai_amount)}</code>\n"
             f"• Reason: <i>{html.escape(ai_reason)}</i>"
         )
+        quick_kb = InlineKeyboardMarkup([
+            [
+                styled_btn("+$5", callback_data=f"qris_credit_{user.id}_5", style="success"),
+                styled_btn("+$7", callback_data=f"qris_credit_{user.id}_7", style="success"),
+                styled_btn("+$10", callback_data=f"qris_credit_{user.id}_10", style="success"),
+            ],
+            [styled_btn("Reject Deposit", callback_data=f"qris_reject_{user.id}", style="danger", emoji_key="emoji_cross")],
+        ])
         await context.bot.send_photo(
             chat_id=ADMIN_CHAT_ID,
             photo=photo_file_id,
             caption=admin_caption,
             parse_mode="HTML",
+            reply_markup=quick_kb,
         )
         await checking.edit_text(
             f"{em('emoji_ai')} <b>AI Check Complete</b>\n"
@@ -1788,6 +1963,85 @@ async def receive_qris_screenshot(update: Update, context: ContextTypes.DEFAULT_
     return ConversationHandler.END
 
 
+async def handle_qris_quick_credit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not is_assistant_or_admin(query.from_user):
+        await query.answer("Unauthorized.", show_alert=True)
+        return
+    await query.answer()
+
+    parts = query.data.split("_")
+    action = parts[1]  # credit or reject
+    target_id = int(parts[2])
+
+    if action == "reject":
+        try:
+            await query.edit_message_caption(
+                caption=f"{em('emoji_cross')} <b>QRIS Deposit REJECTED</b> (User: <code>{target_id}</code>)",
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+        try:
+            await context.bot.send_message(
+                chat_id=target_id,
+                text=(
+                    f"{em('emoji_cross')} <b>QRIS Deposit Rejected</b>\n\n"
+                    f"Your payment screenshot could not be verified. Contact <b>@{html.escape(ADMIN_USERNAME)}</b> if this is a mistake."
+                ),
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+        return
+
+    amount = Decimal(parts[3]).quantize(Decimal("0.0001"))
+    with psycopg.connect(DATABASE_URL) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO users (telegram_id, balance_usd)
+                VALUES (%s, %s)
+                ON CONFLICT (telegram_id) DO UPDATE
+                SET balance_usd = users.balance_usd + EXCLUDED.balance_usd
+                RETURNING balance_usd
+                """,
+                (target_id, amount),
+            )
+            new_bal = Decimal(str(cur.fetchone()[0]))
+            cur.execute(
+                "INSERT INTO deposits (telegram_id, method, tx_ref, amount_usd) VALUES (%s, 'qris_quick', %s, %s)",
+                (target_id, f"qris_{target_id}_{int(datetime.now(timezone.utc).timestamp())}", amount),
+            )
+        conn.commit()
+
+    try:
+        await query.edit_message_caption(
+            caption=(
+                f"{em('emoji_check')} <b>Credited ${amount:.2f} USD</b> to <code>{target_id}</code>\n"
+                f"New Balance: <code>${new_bal:.2f} USD</code>"
+            ),
+            parse_mode="HTML",
+        )
+    except Exception:
+        pass
+    try:
+        await context.bot.send_message(
+            chat_id=target_id,
+            text=(
+                f"{em('emoji_check')} <b>QRIS Deposit Approved!</b>\n\n"
+                f"• <b>Credited:</b> <code>${amount:.2f} USD</code>\n"
+                f"• <b>New Wallet Balance:</b> <code>${new_bal:.2f} USD</code>"
+            ),
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([
+                [styled_btn("Go to Shop", callback_data="menu_shop", style="primary", emoji_key="emoji_shop")]
+            ]),
+        )
+    except Exception:
+        pass
+
+
 async def handle_paylater_admin_decision(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     if not is_assistant_or_admin(query.from_user):
@@ -1796,20 +2050,89 @@ async def handle_paylater_admin_decision(update: Update, context: ContextTypes.D
     await query.answer()
 
     parts = query.data.split("_")
-    action = parts[1]
-    order_id = int(parts[2])
+    action = parts[1]  # approve, reject, extend, reset, ban
+    target_num = int(parts[2])
 
+    if action == "ban":
+        with psycopg.connect(DATABASE_URL) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE users SET is_banned = TRUE, paylater_allowed = FALSE WHERE telegram_id = %s",
+                    (target_num,),
+                )
+            conn.commit()
+        await query.message.reply_text(
+            f"{em('emoji_cross')} User <code>{target_num}</code> has been <b>banned</b> and blocked from Pay Later.",
+            parse_mode="HTML",
+        )
+        return
+
+    order_id = target_num
     with psycopg.connect(DATABASE_URL) as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT telegram_id, account_id, amount_usd FROM paylater_orders WHERE id = %s",
+                """
+                SELECT p.telegram_id, p.account_id, p.amount_usd, a.email
+                FROM paylater_orders p
+                LEFT JOIN netflix_accounts a ON a.id = p.account_id
+                WHERE p.id = %s
+                """,
                 (order_id,),
             )
             row = cur.fetchone()
             if not row:
                 await query.message.reply_text("Pay Later order not found.")
                 return
-            buyer_id, acc_id, amt = row
+            buyer_id, acc_id, amt, acc_email = row
+
+            if action == "reset":
+                if not acc_email:
+                    await query.message.reply_text("No account email linked to this order.")
+                    return
+                status_msg = await query.message.reply_text(
+                    f"{em('emoji_refresh')} Triggering Netflix password reset for <code>{html.escape(acc_email)}</code>...",
+                    parse_mode="HTML",
+                )
+                try:
+                    ok, msg = await asyncio.wait_for(trigger_netflix_reset_sync(acc_email, "US"), timeout=60.0)
+                except Exception as exc:
+                    ok, msg = False, f"Error: {html.escape(str(exc))}"
+                await status_msg.edit_text(f"{em('emoji_check') if ok else em('emoji_warn')} {msg}", parse_mode="HTML")
+                return
+
+            if action == "extend":
+                cur.execute(
+                    """
+                    UPDATE paylater_orders
+                    SET status = 'unpaid', due_at = GREATEST(due_at, NOW()) + INTERVAL '1 day', reminder_stage = 0
+                    WHERE id = %s
+                    RETURNING due_at
+                    """,
+                    (order_id,),
+                )
+                new_due = cur.fetchone()[0]
+                if acc_id:
+                    cur.execute(
+                        "UPDATE netflix_accounts SET access_expires_at = %s WHERE id = %s",
+                        (new_due, acc_id),
+                    )
+                conn.commit()
+                await query.message.reply_text(
+                    f"{em('emoji_check')} Extended Pay Later #{order_id} by <b>+1 day</b> (new due: <b>{new_due.strftime('%Y-%m-%d %H:%M UTC')}</b>).",
+                    parse_mode="HTML",
+                )
+                try:
+                    await context.bot.send_message(
+                        chat_id=buyer_id,
+                        text=(
+                            f"{em('emoji_paylater')} <b>Pay Later #{order_id} Extended (+1 Day)</b>\n"
+                            f"New due date: <b>{new_due.strftime('%Y-%m-%d %H:%M UTC')}</b>."
+                        ),
+                        parse_mode="HTML",
+                    )
+                except Exception:
+                    pass
+                return
 
             if action == "approve":
                 cur.execute(
@@ -1839,12 +2162,15 @@ async def handle_paylater_admin_decision(update: Update, context: ContextTypes.D
                 parse_mode="HTML",
             )
         except Exception:
-            pass
+            await query.message.reply_text(
+                f"{em('emoji_check')} <b>Pay Later #{order_id} marked PAID</b> (Buyer: <code>{buyer_id}</code>).",
+                parse_mode="HTML",
+            )
         await context.bot.send_message(
             chat_id=buyer_id,
             text=(
                 f"{em('emoji_check')} <b>Pay Later #{order_id} Approved!</b>\n\n"
-                "Your QRIS payment was verified. Your account access has been restored &amp; extended to <b>30 days</b>!"
+                "Your payment was verified. Your account access has been restored &amp; extended to <b>30 days</b>!"
             ),
             parse_mode="HTML",
             reply_markup=back_home_keyboard(),
@@ -2264,6 +2590,7 @@ async def handle_rep_country_select(update: Update, context: ContextTypes.DEFAUL
             ),
             parse_mode="HTML",
         )
+        await check_and_alert_low_stock(context, "netflix", "replacement", country)
     else:
         await status_msg.edit_text(
             f"{em('emoji_warn')} Sorry, <b>{country_label(country)}</b> replacement stock is currently empty.\n"
@@ -2420,7 +2747,6 @@ async def receive_mail_lookup(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 
 async def handle_direct_email_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Allows any user to simply type their purchased email in chat to get their code."""
     if not update.message or not update.message.text:
         return
     text = update.message.text.strip().lower()
@@ -2428,6 +2754,9 @@ async def handle_direct_email_message(update: Update, context: ContextTypes.DEFA
         return
 
     user = update.effective_user
+    if is_user_banned(user.id):
+        return
+
     with psycopg.connect(DATABASE_URL) as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -2509,12 +2838,14 @@ async def menu_profile(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             cur.execute("SELECT COUNT(*) FROM orders WHERE telegram_id = %s", (user.id,))
             order_count = cur.fetchone()[0]
 
+    pl_status = f"{em('emoji_check')} Eligible" if can_use_paylater(user.id) else f"{em('emoji_lock')} Locked (1 paid order required)"
     text = (
         f"{em('emoji_profile')} <b>My Profile</b>\n\n"
         f"• <b>Name:</b> {html.escape(user.full_name)}\n"
         f"• <b>Telegram ID:</b> <code>{user.id}</code>\n"
         f"• <b>Wallet Balance:</b> <code>${balance:.2f} USD</code>\n"
-        f"• <b>Total Orders:</b> <b>{order_count}</b>"
+        f"• <b>Total Orders:</b> <b>{order_count}</b>\n"
+        f"• <b>Pay Later:</b> {pl_status}"
     )
     keyboard = InlineKeyboardMarkup([
         [styled_btn("My Orders & Mail Access", callback_data="menu_orders", style="primary", emoji_key="emoji_box")],
@@ -2991,6 +3322,7 @@ async def buy_disney(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             ),
             parse_mode="HTML",
         )
+        await check_and_alert_low_stock(context, "disney", "new", "global")
     else:
         await query.edit_message_text(
             f"{em('emoji_warn')} No <b>Disney+</b> stock available right now. "
@@ -3158,6 +3490,7 @@ async def buy_netflix_country(update: Update, context: ContextTypes.DEFAULT_TYPE
             ),
             parse_mode="HTML",
         )
+        await check_and_alert_low_stock(context, "netflix", "new", country)
     else:
         with psycopg.connect(DATABASE_URL) as conn:
             with conn.cursor() as cur:
@@ -3181,6 +3514,92 @@ async def buy_netflix_country(update: Update, context: ContextTypes.DEFAULT_TYPE
             text=f"{em('emoji_report')} <b>{country_label(country)} Stock Empty</b> — User <code>{user.id}</code> refunded <code>${price:.2f}</code>.",
             parse_mode="HTML",
         )
+
+
+# --- ADMIN: DUES DASHBOARD & PAYLATER WHITELIST ---
+
+async def cmd_dues(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update):
+        return
+    with psycopg.connect(DATABASE_URL) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT p.id, p.telegram_id, p.amount_usd, p.due_at, p.status, a.email, u.username
+                FROM paylater_orders p
+                LEFT JOIN netflix_accounts a ON a.id = p.account_id
+                LEFT JOIN users u ON u.telegram_id = p.telegram_id
+                WHERE p.status IN ('unpaid', 'overdue_revoked', 'pending_review')
+                ORDER BY p.due_at ASC
+                LIMIT 10
+                """
+            )
+            rows = cur.fetchall()
+
+    if not rows:
+        await update.message.reply_text(f"{em('emoji_check')} No active Pay Later dues right now.", parse_mode="HTML")
+        return
+
+    for order_id, buyer_id, amt, due_at, status, acc_email, uname in rows:
+        due_str = due_at.strftime("%Y-%m-%d %H:%M UTC")
+        text = (
+            f"{em('emoji_paylater')} <b>Order #{order_id}</b> [{html.escape(status.upper())}]\n"
+            f"• Buyer: <code>{buyer_id}</code> (@{html.escape(uname or 'N/A')})\n"
+            f"• Account: <code>{html.escape(acc_email or 'N/A')}</code>\n"
+            f"• Due: <code>${Decimal(str(amt)):.2f} USD</code> by <b>{due_str}</b>"
+        )
+        kb = InlineKeyboardMarkup([
+            [
+                styled_btn("Mark Paid", callback_data=f"pl_approve_{order_id}", style="success", emoji_key="emoji_check"),
+                styled_btn("Extend +1d", callback_data=f"pl_extend_{order_id}", style="primary", emoji_key="emoji_paylater"),
+            ],
+            [
+                styled_btn("Send Reset", callback_data=f"pl_reset_{order_id}", style="danger", emoji_key="emoji_key"),
+                styled_btn("Ban User", callback_data=f"pl_ban_{buyer_id}", style="danger", emoji_key="emoji_cross"),
+            ],
+        ])
+        await update.message.reply_text(text, parse_mode="HTML", reply_markup=kb)
+
+
+async def cmd_allowpaylater(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update):
+        return
+    if not context.args:
+        await update.message.reply_text("Usage: <code>/allowpaylater &lt;telegram_id&gt;</code>", parse_mode="HTML")
+        return
+    try:
+        uid = int(context.args[0])
+        with psycopg.connect(DATABASE_URL) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO users (telegram_id, paylater_allowed, is_banned)
+                    VALUES (%s, TRUE, FALSE)
+                    ON CONFLICT (telegram_id) DO UPDATE SET paylater_allowed = TRUE, is_banned = FALSE
+                    """,
+                    (uid,),
+                )
+            conn.commit()
+        await update.message.reply_text(f"{em('emoji_check')} Enabled Pay Later for <code>{uid}</code>.", parse_mode="HTML")
+    except ValueError:
+        await update.message.reply_text("Invalid Telegram ID.")
+
+
+async def cmd_revokepaylater(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update):
+        return
+    if not context.args:
+        await update.message.reply_text("Usage: <code>/revokepaylater &lt;telegram_id&gt;</code>", parse_mode="HTML")
+        return
+    try:
+        uid = int(context.args[0])
+        with psycopg.connect(DATABASE_URL) as conn:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE users SET paylater_allowed = FALSE WHERE telegram_id = %s", (uid,))
+            conn.commit()
+        await update.message.reply_text(f"{em('emoji_cross')} Revoked Pay Later whitelist for <code>{uid}</code>.", parse_mode="HTML")
+    except ValueError:
+        await update.message.reply_text("Invalid Telegram ID.")
 
 
 # --- ADMIN: SET QRIS PHOTOS ---
@@ -3622,6 +4041,7 @@ async def cmd_bulkchangepass_receive(update: Update, context: ContextTypes.DEFAU
 
     changed: list[str] = []
     failed: list[str] = [f"{html.escape(m)} (invalid format)" for m in malformed]
+    retry_lines: list[str] = []
 
     for idx, (target_email, cc) in enumerate(jobs, start=1):
         try:
@@ -3644,6 +4064,7 @@ async def cmd_bulkchangepass_receive(update: Update, context: ContextTypes.DEFAU
         if not ok:
             short_err = re.sub(r"<[^>]+>", "", link_or_err).strip()[:100]
             failed.append(f"{html.escape(target_email)} ({html.escape(cc)}) — {html.escape(short_err)}")
+            retry_lines.append(f"{target_email}:{cc}")
         else:
             try:
                 done, result_msg = await asyncio.wait_for(
@@ -3660,6 +4081,7 @@ async def cmd_bulkchangepass_receive(update: Update, context: ContextTypes.DEFAU
             else:
                 short_res = re.sub(r"<[^>]+>", "", result_msg).strip()[:100]
                 failed.append(f"{html.escape(target_email)} ({html.escape(cc)}) — {html.escape(short_res)}")
+                retry_lines.append(f"{target_email}:{cc}")
 
         if idx < len(jobs):
             await asyncio.sleep(2.5)
@@ -3668,13 +4090,18 @@ async def cmd_bulkchangepass_receive(update: Update, context: ContextTypes.DEFAU
 
     changed_block = "\n".join(f"• <code>{c}</code>" for c in changed) or "<i>None</i>"
     failed_block = "\n".join(f"• {f}" for f in failed) or "<i>None</i>"
+    retry_block = (
+        f"\n\n<b>Copy-Paste Failed List:</b>\n<code>{html.escape(chr(10).join(retry_lines))}</code>"
+        if retry_lines
+        else ""
+    )
 
     summary = (
         f"{em('emoji_check')} <b>Bulk Password Change Complete</b> "
         f"(Changed: <b>{len(changed)}</b> | Failed: <b>{len(failed)}</b>)\n"
         f"New Password: <code>{html.escape(new_password)}</code>\n\n"
         f"<b>Changed:</b>\n{changed_block}\n\n"
-        f"<b>Not Changed / Failed:</b>\n{failed_block}"
+        f"<b>Not Changed / Failed:</b>\n{failed_block}{retry_block}"
     )
 
     if len(summary) <= 4000:
@@ -3735,6 +4162,7 @@ async def cmd_bulkreset_receive(update: Update, context: ContextTypes.DEFAULT_TY
 
     sent: list[str] = []
     failed: list[str] = [f"{html.escape(m)} (invalid format)" for m in malformed]
+    retry_lines: list[str] = []
 
     for idx, (target_email, cc) in enumerate(jobs, start=1):
         try:
@@ -3758,18 +4186,24 @@ async def cmd_bulkreset_receive(update: Update, context: ContextTypes.DEFAULT_TY
         else:
             short_reason = re.sub(r"<[^>]+>", "", msg).strip()[:100]
             failed.append(f"{html.escape(target_email)} ({html.escape(cc)}) — {html.escape(short_reason)}")
+            retry_lines.append(f"{target_email}:{cc}")
 
         if idx < len(jobs):
             await asyncio.sleep(2.5)
 
     sent_block = "\n".join(f"• <code>{s}</code>" for s in sent) or "<i>None</i>"
     failed_block = "\n".join(f"• {f}" for f in failed) or "<i>None</i>"
+    retry_block = (
+        f"\n\n<b>Copy-Paste Failed List:</b>\n<code>{html.escape(chr(10).join(retry_lines))}</code>"
+        if retry_lines
+        else ""
+    )
 
     summary = (
         f"{em('emoji_check')} <b>Bulk Reset Complete</b> "
         f"(Sent: <b>{len(sent)}</b> | Failed: <b>{len(failed)}</b>)\n\n"
         f"<b>Sent:</b>\n{sent_block}\n\n"
-        f"<b>Not Sent / Failed:</b>\n{failed_block}"
+        f"<b>Not Sent / Failed:</b>\n{failed_block}{retry_block}"
     )
 
     if len(summary) <= 4000:
@@ -3813,7 +4247,8 @@ async def cmd_renew(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             cur.execute(
                 """
                 UPDATE netflix_accounts
-                SET access_expires_at = GREATEST(COALESCE(access_expires_at, NOW()), NOW()) + (%s || ' days')::INTERVAL
+                SET access_expires_at = GREATEST(COALESCE(access_expires_at, NOW()), NOW()) + (%s || ' days')::INTERVAL,
+                    renewal_reminded = FALSE
                 WHERE LOWER(email) = %s AND status = 'sold'
                 RETURNING email, sold_to_telegram_id, access_expires_at
                 """,
@@ -4086,7 +4521,7 @@ async def cmd_user(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     with psycopg.connect(DATABASE_URL) as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT telegram_id, username, full_name, balance_usd FROM users WHERE telegram_id = %s",
+                "SELECT telegram_id, username, full_name, balance_usd, paylater_allowed, is_banned FROM users WHERE telegram_id = %s",
                 (uid,),
             )
             u = cur.fetchone()
@@ -4105,7 +4540,9 @@ async def cmd_user(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"• <b>Name:</b> {html.escape(u[2] or 'N/A')}\n"
         f"• <b>Balance:</b> <code>${Decimal(str(u[3])):.2f}</code>\n"
         f"• <b>Orders:</b> {ord_cnt}\n"
-        f"• <b>Total Deposited:</b> <code>${dep_sum:.2f}</code>",
+        f"• <b>Total Deposited:</b> <code>${dep_sum:.2f}</code>\n"
+        f"• <b>Pay Later Whitelisted:</b> {'Yes' if u[4] else 'No'}\n"
+        f"• <b>Banned:</b> {'Yes' if u[5] else 'No'}",
         parse_mode="HTML",
     )
 
@@ -4120,7 +4557,7 @@ async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     with psycopg.connect(DATABASE_URL) as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT telegram_id FROM users")
+            cur.execute("SELECT telegram_id FROM users WHERE is_banned = FALSE")
             user_ids = [r[0] for r in cur.fetchall()]
 
     status_msg = await update.message.reply_text(f"{em('emoji_channel')} Broadcasting to {len(user_ids)} users...", parse_mode="HTML")
@@ -4176,6 +4613,9 @@ async def cmd_adminhelp(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
     await update.message.reply_text(
         f"{em('emoji_box')} <b>Admin Commands</b>\n\n"
+        "• <code>/dues</code> — View &amp; manage active/overdue Pay Later orders\n"
+        "• <code>/allowpaylater &lt;id&gt;</code> — Whitelist a user for Pay Later\n"
+        "• <code>/revokepaylater &lt;id&gt;</code> — Remove user from Pay Later whitelist\n"
         "• <code>/addaccount</code> — Add 1 account (Netflix email-only or Disney+)\n"
         "• <code>/addbulk</code> — Add multiple accounts (Netflix email-only or Disney+)\n"
         "• <code>/setqris</code> — Upload Avee &amp; Orla QRIS photos\n"
@@ -4260,6 +4700,9 @@ def main() -> None:
     )
 
     app.add_handler(conv_handler)
+    app.add_handler(CommandHandler("dues", cmd_dues))
+    app.add_handler(CommandHandler("allowpaylater", cmd_allowpaylater))
+    app.add_handler(CommandHandler("revokepaylater", cmd_revokepaylater))
     app.add_handler(CommandHandler("checkimap", cmd_checkimap))
     app.add_handler(CommandHandler("renew", cmd_renew))
     app.add_handler(CommandHandler("resetpass", cmd_resetpass))
@@ -4281,7 +4724,8 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(menu_shop, pattern="^menu_shop$"))
     app.add_handler(CallbackQueryHandler(menu_paylater, pattern="^menu_paylater$"))
     app.add_handler(CallbackQueryHandler(handle_paylater_buy, pattern=r"^pl_buy_(netflix_indo|netflix_malay|disney)$"))
-    app.add_handler(CallbackQueryHandler(handle_paylater_admin_decision, pattern=r"^pl_(approve|reject)_\d+$"))
+    app.add_handler(CallbackQueryHandler(handle_paylater_admin_decision, pattern=r"^pl_(approve|reject|extend|reset|ban)_\d+$"))
+    app.add_handler(CallbackQueryHandler(handle_qris_quick_credit, pattern=r"^qris_(credit_\d+_\d+|reject_\d+)$"))
     app.add_handler(CallbackQueryHandler(menu_profile, pattern="^menu_profile$"))
     app.add_handler(CallbackQueryHandler(menu_orders, pattern="^menu_orders$"))
     app.add_handler(CallbackQueryHandler(menu_report, pattern="^menu_report$"))
